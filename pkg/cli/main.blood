@@ -69,8 +69,8 @@ pub fn main() fails { std.sys.IoError } {
                 std.sys.Fs.write(args[3], bytes)?
                 std.sys.Stdio.write_out("{\"written\":\"${args[3]}\"}\n")?
             }
-        } else if cmd == "bench-zonal" {
-            let size: u64 = 2000
+        } else if cmd == "bench-zonal" || cmd == "bench-zonal-heavy" {
+            let size: u64 = if cmd == "bench-zonal-heavy" { 8000 } else { 2000 }
             let values: Vec<f64> = Vec.with_capacity(size * size)
             let validity: Vec<array.Validity> = Vec.with_capacity(size * size)
             for i in 0..(size * size) {
@@ -81,14 +81,15 @@ pub fn main() fails { std.sys.IoError } {
                 width: size, height: size, epsg: 32639,
                 transform: grid.Affine {
                     origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
-                    origin_y: 20000.0, col_rotation: 0.0, pixel_height: -10.0,
+                    origin_y: size.to_f64() * 10.0, col_rotation: 0.0, pixel_height: -10.0,
                 },
                 values, validity
             }
             let total: f64 = 0.0
-            for k in 0..500 {
-                let x0 = (k % 25).to_f64() * 800.0
-                let y0 = (k / 25).to_f64() * 1000.0
+            let polys: u64 = if cmd == "bench-zonal-heavy" { 5000 } else { 500 }
+            for k in 0..polys {
+                let x0 = (k % 100).to_f64() * 800.0
+                let y0 = ((k / 100) % 80).to_f64() * 1000.0
                 let ring: Vec<geom.Point> = [
                     geom.Point { x: x0, y: y0 },
                     geom.Point { x: x0 + 400.0, y: y0 },

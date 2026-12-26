@@ -32,3 +32,21 @@ exactly the bottleneck profile it targets.
    make geospatial steps safe for AI agents to call.
 6. **Browser/WASM geospatial**: pure packages for in-browser
    raster/vector work (CLI filesystem layer pending).
+
+## Rust comparison (same synthetic workloads, hand-written Rust)
+
+| Workload | Capillary (Blood) | Rust |
+|---|---|---|
+| Zonal 2000×2000, 500 polygons | 70 ms | 32 ms |
+| Zonal heavy 8000×8000, 5000 polygons | 636 ms | 506 ms |
+| Temporal mean 20×1000×1000 | 223 ms | 161 ms |
+
+Binary size: Capillary 533 KB, Rust bench 469 KB. Checksums identical.
+
+Honest reading: Rust is 1.3–2× faster on these kernels today.
+Capillary does not beat GeoRust on raw speed or ecosystem maturity
+(geo, gdal bindings, proj, geos, geozero are years ahead in breadth).
+Its case is different: one unified raster+vector+EO model with
+validity semantics, no GDAL/PROJ/GEOS runtime, one small binary,
+and agent-first typed errors — versus assembling many crates plus
+native bindings in Rust.
