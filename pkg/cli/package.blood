@@ -8,5 +8,8 @@ Package {
         Dep { name: "grid" }
         Dep { name: "indices" }
         Dep { name: "geotiff" }
+        Dep { name: "crs" }
+        Dep { name: "geom" }
+        Dep { name: "rastervector" }
     ]
 }

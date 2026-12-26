@@ -489,3 +489,151 @@ test "rejects non-tiff bytes with a typed error" {
     let result = inspect(move bytes)
     assert result.is_err()
 }
+
+/// Read a window (x, y, width, height) of one band. The returned grid
+/// transform is shifted to the window origin.
+pub fn read_band_window(
+    move bytes: Vec<u8>, band: u64,
+    x: u64, y: u64, width: u64, height: u64,
+) -> Result<grid.Grid, Error> {
+    let full = read_band(move bytes, band)?
+    if x + width > full.width || y + height > full.height {
+        return .Err(.Truncated)
+    }
+    let values: Vec<f64> = Vec.with_capacity(width * height)
+    let validity: Vec<array.Validity> = Vec.with_capacity(width * height)
+    for row in 0..height {
+        for col in 0..width {
+            let idx = (y + row) * full.width + (x + col)
+            values.push(full.values[idx])
+            validity.push(full.validity[idx])
+        }
+    }
+    let t = full.transform
+    .Ok(grid.Grid {
+        width, height, epsg: full.epsg
+        transform: grid.Affine {
+            origin_x: t.origin_x + x.to_f64() * t.pixel_width
+            pixel_width: t.pixel_width
+            row_rotation: t.row_rotation
+            origin_y: t.origin_y + y.to_f64() * t.pixel_height
+            col_rotation: t.col_rotation
+            pixel_height: t.pixel_height
+        }
+        values
+        validity
+    })
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u64) {
+    out.push((v % 256).to_u8())
+    out.push(((v / 256) % 256).to_u8())
+}
+
+priv fn push_u32(mut out: Vec<u8>, v: u64) {
+    for i in 0..4 { out.push(((v >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_f64(mut out: Vec<u8>, v: f64) {
+    let bits = v.to_bits()
+    for i in 0..8 { out.push(((bits >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_tag(mut out: Vec<u8>, id: u64, typ: u64, count: u64, value: u64) {
+    push_u16(mut out, id)
+    push_u16(mut out, typ)
+    push_u32(mut out, count)
+    push_u32(mut out, value)
+}
+
+/// Write a single-band float32 GeoTIFF (zstd, strips, Predictor 1)
+/// with pixel scale, tiepoint and EPSG GeoKey. Round-trips through
+/// read_band and GDAL.
+pub fn write_grid_f32(g: grid.Grid) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity(g.width * g.height * 4)
+    for i in 0..g.values.len() {
+        let bits = g.values[i].to_f32().to_bits().to_u64()
+        for b in 0..4 { raw.push(((bits >> (8 * b)) % 256).to_u8()) }
+    }
+    let compressed = std.compress.zstd.compress(raw.view_of())
+    // Layout: header(8) + IFD + scale(24) + tiepoint(48) + geokeys(32) + data
+    let tag_count: u64 = 14
+    let ifd_at: u64 = 8
+    let scale_at = ifd_at + 2 + tag_count * 12 + 4
+    let tie_at = scale_at + 24
+    let keys_at = tie_at + 48
+    let data_at = keys_at + 32
+    let out: Vec<u8> = Vec.with_capacity(data_at + compressed.len())
+    out.push(73)
+    out.push(73)
+    push_u16(mut out, 42)
+    push_u32(mut out, ifd_at)
+    push_u16(mut out, tag_count)
+    push_tag(mut out, 256, 4, 1, g.width)
+    push_tag(mut out, 257, 4, 1, g.height)
+    push_tag(mut out, 258, 3, 1, 32)
+    push_tag(mut out, 259, 3, 1, 50000)
+    push_tag(mut out, 262, 3, 1, 1)
+    push_tag(mut out, 273, 4, 1, data_at)
+    push_tag(mut out, 277, 3, 1, 1)
+    push_tag(mut out, 278, 4, 1, g.height)
+    push_tag(mut out, 279, 4, 1, compressed.len())
+    push_tag(mut out, 284, 3, 1, 1)
+    push_tag(mut out, 339, 3, 1, 3)
+    push_tag(mut out, 33550, 12, 3, scale_at)
+    push_tag(mut out, 33922, 12, 6, tie_at)
+    push_tag(mut out, 34735, 3, 16, keys_at)
+    push_u32(mut out, 0)
+    push_f64(mut out, g.transform.pixel_width)
+    push_f64(mut out, -g.transform.pixel_height)
+    push_f64(mut out, 0.0)
+    push_f64(mut out, 0.0)
+    push_f64(mut out, 0.0)
+    push_f64(mut out, 0.0)
+    push_f64(mut out, g.transform.origin_x)
+    push_f64(mut out, g.transform.origin_y)
+    push_f64(mut out, 0.0)
+    // GeoKeyDirectory: header + GTModelType + ProjectedCSType
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    push_u16(mut out, 0)
+    push_u16(mut out, 2)
+    push_u16(mut out, 1024)
+    push_u16(mut out, 0)
+    push_u16(mut out, 1)
+    push_u16(mut out, 1)
+    push_u16(mut out, 3072)
+    push_u16(mut out, 0)
+    push_u16(mut out, 1)
+    push_u16(mut out, g.epsg.to_u64())
+    for _i in 0..4 { push_u16(mut out, 0) }
+    for i in 0..compressed.len() { out.push(compressed[i]) }
+    out
+}
+
+test "write then read roundtrip" {
+    let g = grid.Grid {
+        width: 2, height: 2, epsg: 32639,
+        transform: grid.Affine {
+            origin_x: 500000.0, pixel_width: 10.0, row_rotation: 0.0,
+            origin_y: 3500000.0, col_rotation: 0.0, pixel_height: -10.0,
+        },
+        values: [1.5, 2.5, 3.5, 4.5]
+        validity: [.Valid, .Valid, .Valid, .Valid]
+    }
+    let bytes = write_grid_f32(g)
+    let back = read_band(move bytes, 1)
+    assert back.is_ok()
+    let grid_back = if back is .Ok(gb) { gb } else { grid.Grid {
+        width: 0, height: 0, epsg: 0,
+        transform: grid.Affine {
+            origin_x: 0.0, pixel_width: 1.0, row_rotation: 0.0,
+            origin_y: 0.0, col_rotation: 0.0, pixel_height: -1.0,
+        },
+        values: []
+        validity: []
+    } }
+    assert grid_back.epsg == 32639
+    assert grid_back.values[0] == 1.5
+    assert grid_back.values[3] == 4.5
+}

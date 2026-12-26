@@ -1,0 +1,65 @@
+namespace rastervector
+
+// Raster-vector operations that are bottlenecks in Python stacks:
+// zonal statistics over pixel centres, validity-aware.
+
+/// Statistics of grid pixels whose centres fall inside the ring.
+/// Ring coordinates must be in the grid CRS. Invalid pixels are
+/// excluded and reported through Stats counts.
+pub fn zonal_stats(g: grid.Grid, ring: [geom.Point]) -> Option<array.Stats> {
+    let bb = geom.bbox(ring)
+    if bb is .None { return .None }
+    let bounds = bb ?? geom.BBox { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+    let values: Vec<f64> = Vec.with_capacity(1024)
+    let validity: Vec<array.Validity> = Vec.with_capacity(1024)
+    for row in 0..g.height {
+        for col in 0..g.width {
+            let centre = grid.pixel_center(g.transform, col, row)
+            if centre.x < bounds.min_x || centre.x > bounds.max_x { continue }
+            if centre.y < bounds.min_y || centre.y > bounds.max_y { continue }
+            if geom.point_in_polygon(geom.Point { x: centre.x, y: centre.y }, ring) {
+                let idx = row * g.width + col
+                values.push(g.values[idx])
+                validity.push(g.validity[idx])
+            }
+        }
+    }
+    array.stats(values.view_of(), validity.view_of())
+}
+
+/// Mask a grid by a classification band: pixels whose class is in
+/// `invalid_classes` become Masked (SCL cloud/shadow, Fmask, ...).
+pub fn mask_by_class(
+    move g: grid.Grid, classes: [f64], invalid_classes: [f64],
+) -> grid.Grid {
+    let n = if g.values.len() < classes.len() { g.values.len() } else { classes.len() }
+    for i in 0..n {
+        for k in 0..invalid_classes.len() {
+            if classes[i] == invalid_classes[k] {
+                g.validity[i] = array.Validity.Masked
+            }
+        }
+    }
+    g
+}
+
+test "zonal stats over half a grid" {
+    let g = grid.Grid {
+        width: 2, height: 2, epsg: 32639,
+        transform: grid.Affine {
+            origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+            origin_y: 20.0, col_rotation: 0.0, pixel_height: -10.0,
+        },
+        values: [1.0, 100.0, 3.0, 100.0]
+        validity: [.Valid, .Valid, .Valid, .Valid]
+    }
+    let ring: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 20.0 }, geom.Point { x: 0.0, y: 20.0 },
+    ]
+    let s = zonal_stats(g, ring.view_of())
+    assert s.is_some()
+    let st = s ?? array.Stats { mean: 0.0, min: 0.0, max: 0.0, valid: 0, total: 0 }
+    assert st.mean == 2.0
+    assert st.valid == 2
+}

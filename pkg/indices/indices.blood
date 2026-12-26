@@ -55,3 +55,29 @@ test "ndvi computes and validates bands" {
     let nir2 = Band { name: "B08", wavelength_nm: 842.0, grid: test_grid([0.5, 0.4]) }
     assert ndvi(nir2, blue).is_none()
 }
+
+/// NDWI (McFeeters): (green - nir) / (green + nir).
+pub fn ndwi_value(green: f64, nir: f64) -> Option<f64> {
+    if green + nir == 0.0 { return .None }
+    .Some((green - nir) / (green + nir))
+}
+
+/// EVI: 2.5 * (nir - red) / (nir + 6*red - 7.5*blue + 1).
+pub fn evi_value(nir: f64, red: f64, blue: f64) -> Option<f64> {
+    let denom = nir + 6.0 * red - 7.5 * blue + 1.0
+    if denom == 0.0 { return .None }
+    .Some(2.5 * (nir - red) / denom)
+}
+
+/// SAVI with soil brightness factor L (default 0.5).
+pub fn savi_value(nir: f64, red: f64, l: f64) -> Option<f64> {
+    let denom = nir + red + l
+    if denom == 0.0 { return .None }
+    .Some((1.0 + l) * (nir - red) / denom)
+}
+
+/// Sentinel-2 SCL classes that must be masked for surface indices:
+/// 0 nodata, 1 saturated, 3 cloud shadow, 8/9 cloud, 10 cirrus, 11 snow.
+pub fn scl_invalid_classes() -> Vec<f64> {
+    [0.0, 1.0, 3.0, 8.0, 9.0, 10.0, 11.0]
+}

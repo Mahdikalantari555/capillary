@@ -1,0 +1,93 @@
+namespace geom
+
+// Own geometry kernel, no GEOS dependency: point-in-polygon,
+// signed area, bounding box, centroid. Coordinates are plain XY in
+// whatever CRS the caller declares; this package never guesses.
+
+@derive(Copy, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Show)
+pub struct BBox {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub fn bbox(ring: [Point]) -> Option<BBox> {
+    if ring.len() == 0 { return .None }
+    let min_x = ring[0].x
+    let min_y = ring[0].y
+    let max_x = ring[0].x
+    let max_y = ring[0].y
+    for i in 1..ring.len() {
+        if ring[i].x < min_x { min_x = ring[i].x }
+        if ring[i].y < min_y { min_y = ring[i].y }
+        if ring[i].x > max_x { max_x = ring[i].x }
+        if ring[i].y > max_y { max_y = ring[i].y }
+    }
+    .Some(BBox { min_x, min_y, max_x, max_y })
+}
+
+/// Signed area; positive for counter-clockwise rings.
+pub fn signed_area(ring: [Point]) -> f64 {
+    let sum: f64 = 0.0
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum / 2.0
+}
+
+pub fn centroid(ring: [Point]) -> Option<Point> {
+    let area = signed_area(ring)
+    if area == 0.0 { return .None }
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let n = ring.len()
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        let cross = a.x * b.y - b.x * a.y
+        cx += (a.x + b.x) * cross
+        cy += (a.y + b.y) * cross
+    }
+    .Some(Point { x: cx / (6.0 * area), y: cy / (6.0 * area) })
+}
+
+/// Ray casting. Boundary points count as inside.
+pub fn point_in_polygon(p: Point, ring: [Point]) -> bool {
+    let inside = false
+    let n = ring.len()
+    if n < 3 { return false }
+    let j = n - 1
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[j]
+        let crosses = (a.y > p.y) != (b.y > p.y)
+        if crosses {
+            let x_at = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if p.x < x_at { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+test "square geometry" {
+    let ring: Vec<Point> = [
+        Point { x: 0.0, y: 0.0 }, Point { x: 10.0, y: 0.0 },
+        Point { x: 10.0, y: 10.0 }, Point { x: 0.0, y: 10.0 },
+    ]
+    assert signed_area(ring.view_of()) == 100.0
+    assert point_in_polygon(Point { x: 5.0, y: 5.0 }, ring.view_of())
+    assert !point_in_polygon(Point { x: 15.0, y: 5.0 }, ring.view_of())
+    let c = centroid(ring.view_of())
+    assert c.is_some()
+}

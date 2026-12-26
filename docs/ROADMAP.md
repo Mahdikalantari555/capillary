@@ -94,3 +94,18 @@ against documented behaviour.
 - Per phase: benchmark note with method and caveats; community update.
 - Always: fixes go upstream where the code lives; Capillary never forks
   quietly.
+
+## Registered future work (2026-12-26)
+- Sentinel-1 (GRD + RTC, VV/VH, orbit/incidence metadata, terrain
+  correction hooks) must be added; GeoDataEngine MPC download currently
+  needs GDAL Python bindings for S1 clipping, Capillary must not.
+- Support all data: optical (S2, Landsat, HLS), SAR (S1), DEM, land
+  cover, vector (GeoJSON, FlatGeobuf, GeoPackage, Shapefile, GeoParquet),
+  tiles (MVT/PMTiles), STAC.
+- GDAL replacement strategy: own format codecs + CRS math + warp/resample
+  kernels, oracle-tested against GDAL; no GDAL/PROJ runtime dependency.
+- Final form: single small cross-platform binary (native + WASM),
+  no Python, no system geospatial stack.
+- Performance focus: implement Python bottlenecks natively — zonal
+  statistics, masking, index computation, resampling, rasterisation,
+  polygonisation, time-series reduction.

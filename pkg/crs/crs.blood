@@ -1,0 +1,99 @@
+namespace crs
+
+// Own CRS math, no PROJ dependency. WGS84 UTM forward/inverse
+// (standard series expansion, sub-metre within a zone) and
+// Web Mercator. EPSG:326xx north, 327xx south, 3857, 4326.
+
+@derive(Copy, Show)
+pub struct LonLat {
+    pub lon: f64
+    pub lat: f64
+}
+
+@derive(Copy, Show)
+pub struct XY {
+    pub x: f64
+    pub y: f64
+}
+
+priv const PI: f64 = 3.141592653589793
+priv const A: f64 = 6378137.0
+priv const F: f64 = 1.0 / 298.257223563
+priv const K0: f64 = 0.9996
+
+pub fn utm_zone(lon: f64) -> u64 {
+    let z = ((lon + 180.0) / 6.0).floor().to_u64() + 1
+    if z > 60 { 60 } else { z }
+}
+
+pub fn utm_epsg(lon: f64, lat: f64) -> i32 {
+    let zone = utm_zone(lon).to_i32()
+    if lat >= 0.0 { 32600 + zone } else { 32700 + zone }
+}
+
+pub fn lonlat_to_utm(p: LonLat, zone: u64, northern: bool) -> XY {
+    let e2 = F * (2.0 - F)
+    let ep2 = e2 / (1.0 - e2)
+    let lat = p.lat * PI / 180.0
+    let lon = p.lon * PI / 180.0
+    let lon0 = ((zone.to_f64() - 1.0) * 6.0 - 180.0 + 3.0) * PI / 180.0
+    let sin_lat = std.f64.sin(lat)
+    let cos_lat = std.f64.cos(lat)
+    let tan_lat = std.f64.tan(lat)
+    let n = A / std.f64.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    let t = tan_lat * tan_lat
+    let c = ep2 * cos_lat * cos_lat
+    let acoef = cos_lat * (lon - lon0)
+    let m = A * ((1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0) * lat
+        - (3.0 * e2 / 8.0 + 3.0 * e2 * e2 / 32.0) * std.f64.sin(2.0 * lat)
+        + (15.0 * e2 * e2 / 256.0) * std.f64.sin(4.0 * lat))
+    let x = K0 * n * (acoef + (1.0 - t + c) * acoef * acoef * acoef / 6.0) + 500000.0
+    let y0 = K0 * (m + n * tan_lat * (acoef * acoef / 2.0
+        + (5.0 - t + 9.0 * c + 4.0 * c * c) * acoef * acoef * acoef * acoef / 24.0))
+    XY { x, y: if northern { y0 } else { y0 + 10000000.0 } }
+}
+
+pub fn utm_to_lonlat(p: XY, zone: u64, northern: bool) -> LonLat {
+    let e2 = F * (2.0 - F)
+    let ep2 = e2 / (1.0 - e2)
+    let x = p.x - 500000.0
+    let y = if northern { p.y } else { p.y - 10000000.0 }
+    let m = y / K0
+    let mu = m / (A * (1.0 - e2 / 4.0 - 3.0 * e2 * e2 / 64.0))
+    let e1 = (1.0 - std.f64.sqrt(1.0 - e2)) / (1.0 + std.f64.sqrt(1.0 - e2))
+    let fp = mu
+        + (3.0 * e1 / 2.0 - 27.0 * e1 * e1 * e1 / 32.0) * std.f64.sin(2.0 * mu)
+        + (21.0 * e1 * e1 / 16.0) * std.f64.sin(4.0 * mu)
+        + (151.0 * e1 * e1 * e1 / 96.0) * std.f64.sin(6.0 * mu)
+    let sin_fp = std.f64.sin(fp)
+    let cos_fp = std.f64.cos(fp)
+    let tan_fp = std.f64.tan(fp)
+    let c1 = ep2 * cos_fp * cos_fp
+    let t1 = tan_fp * tan_fp
+    let n1 = A / std.f64.sqrt(1.0 - e2 * sin_fp * sin_fp)
+    let r1 = A * (1.0 - e2) / std.f64.pow(1.0 - e2 * sin_fp * sin_fp, 1.5)
+    let d = x / (n1 * K0)
+    let lat = fp - (n1 * tan_fp / r1) * (d * d / 2.0
+        - (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * ep2) * d * d * d * d / 24.0)
+    let lon0 = ((zone.to_f64() - 1.0) * 6.0 - 180.0 + 3.0) * PI / 180.0
+    let lon = lon0 + (d - (1.0 + 2.0 * t1 + c1) * d * d * d / 6.0) / cos_fp
+    LonLat { lon: lon * 180.0 / PI, lat: lat * 180.0 / PI }
+}
+
+pub fn lonlat_to_web_mercator(p: LonLat) -> XY {
+    let lat = p.lat * PI / 180.0
+    XY {
+        x: A * p.lon * PI / 180.0
+        y: A * std.f64.ln(std.f64.tan(PI / 4.0 + lat / 2.0))
+    }
+}
+
+test "utm roundtrip near Isfahan" {
+    let p = LonLat { lon: 51.67, lat: 32.65 }
+    assert utm_zone(p.lon) == 39
+    assert utm_epsg(p.lon, p.lat) == 32639
+    let xy = lonlat_to_utm(p, 39, true)
+    let back = utm_to_lonlat(xy, 39, true)
+    assert back.lon - p.lon < 0.00001 && p.lon - back.lon < 0.00001
+    assert back.lat - p.lat < 0.00001 && p.lat - back.lat < 0.00001
+}
