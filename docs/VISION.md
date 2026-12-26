@@ -1,72 +1,78 @@
 # Vision
 
-## The problem
+## The ambition
 
-Earth observation runs on Python: rasterio for files, NumPy for arrays,
-xarray for labelled grids, dask for chunking, GDAL underneath everything.
-It works, and it has three structural costs.
+Capillary is a complete, foundational geospatial library in Blood: raster
+and vector data in one coherent, typed, capability-declared system.
 
-**Correctness is conventional, not enforced.** Nothing stops a script from
-computing NDVI with the wrong bands, averaging over cloud, forgetting the
-reflectance scale factor, or aligning two grids that do not share a CRS.
-These errors do not crash; they publish.
+Not a port of GDAL, GEOS, PROJ, NumPy, xarray or PostGIS — a ground-up
+foundation that learns from all of them and refuses their worst failure
+modes: silent CRS mismatches, invalid geometry that propagates, nodata
+that becomes zero, band mix-ups, format drivers that guess, and APIs an
+agent cannot check before running.
 
-**Deployment is heavy.** A minimal EO tool drags an interpreter, GDAL and
-hundreds of megabytes of wheels. Startup is measured in hundreds of
-milliseconds before the first pixel is read. Shipping a tool to a field
-laptop, a satellite-adjacent edge box or a browser is painful.
+The long-term goal is simple to state: **any geospatial program a person
+or agent needs to write — reading a COG, joining fields to a time series,
+tiling a city, masking clouds, transforming coordinates — should be
+expressible in Capillary, correctly, in a small native binary with no
+GDAL installation.**
 
-**Agents write this code now.** A growing share of geospatial code is
-drafted by AI agents. Python's dynamic, convention-heavy stack gives an
-agent little to check against: no declared effects, no band semantics, no
-validity tracking. The agent produces plausible code; the human inherits
-the silent errors.
+## Why now
 
-## The bet
+Three things changed at once.
 
-Blood is an agent-first systems language: explicit effects and failures in
-signatures, compile-time ownership without a GC, fast checking, property
-tests, and small native binaries. Capillary applies those properties to
-gridded Earth-observation data.
+1. **Blood exists.** An agent-first systems language with explicit effects
+   and failures, compile-time ownership, fast checking and small binaries.
+   Geospatial code is exactly where declared capabilities and typed errors
+   pay off: files, networks, coordinates and units everywhere.
+2. **Agents write geospatial code.** The API surface must be checkable:
+   band semantics, CRS, validity and effects in signatures, not in
+   comments and convention.
+3. **The ecosystem is young.** Blood already has serious geospatial work —
+   blood-geo (geometry, CRS, H3, format I/O, COG), geo-blood (oracle-tested
+   grid kernels), bloodsheds (watershed analysis), DuckBlood (columnar
+   geospatial SQL). What is missing is the unified foundation that makes
+   them one system: a shared data model, shared validity and CRS semantics,
+   conformance tests, and a maintained path from experiment to release.
 
-The name is the thesis. A capillary is where exchange happens in a body,
-and how water moves through soil and plant tissue. Capillary is the thin,
-typed layer where satellite data becomes a decision — small enough to
-audit, fast enough to disappear.
-
-## Who it is for
-
-1. **Remote-sensing researchers** who need reproducible, auditable
-   processing over Sentinel-2/Landsat time series, and who are tired of
-   environment drift.
-2. **Agent builders** who need geospatial operations with declared
-   capabilities, typed errors and JSON/MCP surfaces.
-3. **Tool builders** shipping CLI utilities, WASM viewers and edge
-   processors that cannot carry GDAL.
+Capillary is that foundation. It composes what exists, contributes fixes
+upstream, and builds what is missing.
 
 ## Principles
 
-- **Semantics over syntax.** Band, scene, CRS, time, nodata and units are
-  types and values, not comments.
-- **Invalid is a value.** Masked/nodata/out-of-domain pixels are tracked
-  explicitly through every operation and reported in every statistic.
-- **Lazy by default, deterministic always.** Computations build a chunk
-  graph; execution order and floating-point reduction order are specified,
-  so results reproduce bit-for-bit on the same inputs.
-- **Compose, do not reinvent.** GeoTIFF/COG I/O comes from blood-geo
-  `geoio`; geometry and CRS from `geo`; grid kernels may come from
-  geo-blood. Capillary's contribution is the data model and EO semantics.
-- **Oracle or it did not happen.** Every numeric claim is checked against
-  GDAL/NumPy/xarray on real data.
-- **Small surface, complete core.** Cover the EO workflow end to end —
-  search, read, mask, index, aggregate, write — rather than cloning all
-  of NumPy.
+- **One data model.** Geometry, grids, feature tables and tiles share CRS,
+  validity, provenance and error semantics. Raster-vector operations are
+  first-class, not glue code.
+- **Semantics in types.** Band, CRS, units, dimension names and geometry
+  validity are values the checker and runtime enforce.
+- **Invalid is explicit.** Nodata, masked pixels, invalid geometry and
+  out-of-domain results are tracked, never silently zeroed.
+- **Standards, verified.** OGC Simple Features, GeoTIFF/COG, STAC,
+  GeoParquet, FlatGeobuf, PMTiles — implemented against conformance and
+  oracle tests, not against hope.
+- **Pure core, declared edges.** Geometry, grids and kernels are pure and
+  compile to WebAssembly. I/O and network access are capabilities.
+- **Deterministic execution.** Chunked and parallel work reproduces
+  bit-for-bit; reduction order is specified.
+- **Compose, then complete.** Reuse blood-geo and geo-blood where strong;
+  fix gaps upstream by PR; build the missing layers in Capillary.
+- **Oracle or it did not happen.** GDAL, GEOS/Shapely, PROJ, NumPy and
+  xarray are the reference until Capillary earns its own conformance suite.
+
+## Who it is for
+
+Researchers processing Earth-observation time series; engineers shipping
+geospatial tools, tiles and edge processors; agent builders who need
+typed, capability-declared geospatial operations; and the Blood community,
+which deserves a geospatial foundation as serious as its language design.
 
 ## What success looks like
 
-A researcher replaces a rasterio+xarray script with a Capillary program
-that starts in milliseconds, ships as one small binary, refuses the three
-most common silent errors at compile or load time, and produces numbers
-that match GDAL exactly where they should. An agent can generate that
-program from the API docs alone and the checker catches its mistakes
-before any data is read.
+- A Sentinel-2 zonal time-series workflow, a vector-tile pipeline and a
+  field-boundary spatial join all run from one small binary.
+- The three classic silent errors — CRS mismatch, nodata contamination,
+  wrong band — are caught before computation.
+- Upstream Blood geospatial projects depend on Capillary's data model, and
+  Capillary depends on their kernels and I/O. The ecosystem compounds.
+- An agent given only the API manifest writes a correct program, and the
+  checker catches its mistakes before any data is read.

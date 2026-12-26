@@ -1,126 +1,111 @@
 # Specification
 
-## 1. Scope
+Capillary is a foundational geospatial library for Blood, covering raster
+and vector data in one typed system. This document is the contract;
+docs/ROADMAP.md sequences the work, docs/API.md fixes the surface.
 
-Capillary is a Blood library plus CLI for gridded Earth-observation data.
-Version 1 covers the Sentinel-2 workflow end to end and generalises to
-other optical sensors through a sensor registry.
+## 1. Geometry
 
-### In scope
+- OGC Simple Features types: Point, LineString, Polygon, MultiPoint,
+  MultiLineString, MultiPolygon, GeometryCollection; XY, XYZ, XYM, XYZM.
+- Validity checking and repair with explicit reporting; invalid geometry
+  is a value with a reason, never a silent surprise downstream.
+- Predicates: intersects, contains, within, touches, crosses, overlaps,
+  disjoint, equals, covers — DE-9IM based.
+- Constructive operations: buffer, intersection, union, difference,
+  symmetric difference, convex hull, centroid, simplify, snap, clip.
+- Measures: length, area, distance, bearing, with CRS-aware units.
+- Codecs: WKB/EWKB, WKT/EWKT, GeoJSON geometry.
+- Oracle: GEOS via Shapely.
 
-- Typed ND arrays with named dimensions and coordinates
-- Lazy chunked execution with deterministic reductions
-- GeoTIFF/COG windowed reading and writing (via blood-geo `geoio`)
-- Sentinel-2 scene model: bands, wavelengths, resolutions, scale/offset,
-  nodata, SCL cloud masking, acquisition time, tile identity
-- Spectral indices with validity propagation
-- Zonal statistics over polygons, including time series
-- STAC search and asset access
-- CLI, JSON output and an MCP server for agents
-- WebAssembly build of the pure compute core
+## 2. CRS and coordinates
 
-### Non-goals (v1)
+- EPSG registry subset covering global and common national systems,
+  extensible by data, not code.
+- Transforms between geographic, projected and geocentric coordinates;
+  datum shifts where defined; axis order explicit, never guessed.
+- Every geometry, grid and feature table carries its CRS. Operations
+  between different CRSs fail unless explicitly reprojected.
+- Oracle: PROJ via pyproj.
 
-- General linear algebra, FFT, optimisation
-- Plotting and interactive visualisation
-- Vector editing, topology repair, full GIS
-- Arbitrary GDAL drivers (only GeoTIFF/COG and raw arrays)
-- SAR processing, atmospheric correction, classification models
-- Distributed/cluster execution (single machine, many cores)
+## 3. Spatial indexing and tiling
 
-## 2. Data model
+- STR R-Tree for feature and tile lookup; Hilbert ordering for storage.
+- H3 hexagonal indexing; quadkey and XYZ tile addressing.
+- Vector tiles (MVT) encoding/decoding; raster tile pyramids; PMTiles and
+  MBTiles containers; range-request friendly layouts throughout.
 
-### 2.1 Array
+## 4. Raster and grids
 
-`Array<T>` is an N-dimensional, row-major, typed array with a shape and
-strides. Element types: `u8 u16 u32 i16 i32 f32 f64 bool`. Arrays are
-values; mutation happens through explicit `mut` parameters. Views
-(slicing, transposing named dimensions) do not copy.
+- Typed ND arrays (`u8 u16 u32 i16 i32 f32 f64 bool`), views, broadcasting,
+  reductions — the NumPy core geospatial work needs.
+- Named dimensions with coordinates (x, y, time, band, …), alignment by
+  name, explicit resampling and reprojection — the xarray core.
+- Validity per pixel: Valid, Nodata, Masked(reason), OutOfDomain,
+  propagated through every operation and reported in every statistic.
+- Lazy chunked execution: fused elementwise chains, bounded memory,
+  deterministic reductions, parallel scheduler.
+- Kernels: focal statistics, morphology, distance transform, labelling,
+  contours, hillshade/slope/aspect, least-cost path.
 
-### 2.2 Grid
+## 5. Vector data
 
-`Grid<T>` is an `Array<T>` plus:
+- Feature tables with typed attribute schemas and geometry column.
+- Spatial joins, overlay, dissolve, clip, nearest neighbour, aggregation.
+- Attribute filtering and expression evaluation with typed errors.
 
-- named dimensions (`x`, `y`, `time`, `band`, …), each with coordinates
-- a CRS (EPSG code plus WKT when available)
-- an affine geotransform for spatial dimensions
-- units and a long name
-- a validity mask (see 2.4)
-- provenance: source assets, processing steps, software version
+## 6. Raster-vector operations
 
-Dimension names are part of the API contract: operations align by name,
-never by position alone. Aligning grids with different CRS, resolution or
-extent is an explicit operation (`reproject`, `resample`, `align`) that
-fails with a typed error when it cannot be done safely.
+- Zonal statistics over polygons, including time series, with valid
+  fractions per zone and date.
+- Rasterisation (burn polygons with explicit rules), vectorisation
+  (polygonise classified rasters), sampling, masking by geometry,
+  contours from grids.
 
-### 2.3 Band and Scene
+## 7. Formats
 
-`Band` carries sensor identity: name (`B04`), central wavelength, bandwidth,
-native resolution, scale, offset, nodata value and unit. `Scene` is a set
-of bands sharing an acquisition: sensor, tile, sensing time, CRS, footprint
-and processing level. Index functions accept bands and validate them:
-NDVI requires a red and a near-infrared band; passing blue is a typed
-error, not a wrong number.
+Read and write, with conformance/oracle tests per format:
 
-### 2.4 Validity
+- Raster: GeoTIFF/COG (classic and BigTIFF, tiled/striped, None/LZW/
+  Deflate/ZSTD, Predictor 2/3, overviews, ranged window reads)
+- Vector: GeoJSON/GeoJSONSeq, FlatGeobuf, GeoPackage, Shapefile,
+  KML/GPX, GeoParquet
+- Tiles: PMTiles, MBTiles, MVT
+- Interchange: raw arrays, JSON, CSV with geometry
 
-Every grid carries validity per pixel: `Valid`, `Nodata`, `Masked(reason)`
-or `OutOfDomain`. Operations propagate validity:
+Format I/O composes blood-geo `geoio`/`pmtiles` where strong; gaps are
+fixed upstream. Malformed input always yields typed errors, never traps.
 
-- arithmetic: invalid operand ⇒ invalid result, reason preserved
-- indices: denominator zero or invalid input ⇒ `OutOfDomain`/`Nodata`
-- statistics: computed over valid pixels only, and always report
-  `valid`, `total` and `valid_fraction`
-- a statistic over zero valid pixels is an error, never NaN
+## 8. Earth observation
 
-This is the single most important semantic in Capillary. It exists because
-silent nodata/cloud contamination is the most common EO error.
+- Sensor registry: Sentinel-2 and Landsat first; band identity, wavelength,
+  resolution, scale/offset, nodata and units as types.
+- Scene model with acquisition time, tile, footprint and processing level.
+- Cloud/shadow masking (SCL for Sentinel-2) with documented class mapping.
+- Spectral indices (NDVI, NDWI, EVI, NDRE, NBR, …) with band validation
+  and validity propagation.
+- STAC search and typed asset access; ranged COG reads fetch only needed
+  tiles.
 
-## 3. Execution
+## 9. Execution and deployment
 
-Computations build a lazy graph of chunk operations. Chunks are spatial
-tiles (default 256×256) and time slices. Execution is deterministic:
-chunk order and reduction order are fixed by the graph, independent of
-thread count. Parallelism uses a bounded worker pool; memory is bounded
-by a configurable budget and the scheduler must respect it.
+- Pure core packages compile to WebAssembly with no imports.
+- CLI as a single small native binary; every command supports `--json`.
+- MCP server exposing operations to agents with typed inputs/outputs.
+- Machine-readable API manifest and `llms.txt` generated from signatures.
 
-Windowed COG reads fetch only intersecting tiles. A computation over a
-small polygon must not read a whole scene.
+## 10. Errors, effects, provenance
 
-## 4. I/O
+- Public functions declare capabilities (`needs`) and typed failures
+  (`fails`). No hidden file, network or clock access.
+- Errors carry stable codes, human messages and fix hints.
+- Every dataset carries provenance: sources, processing steps, versions.
+  Results can explain how they were made.
 
-- GeoTIFF/COG read/write through blood-geo `geoio`, including zstd/deflate/
-  LZW, tiled layouts, overviews and Predictor 2/3.
-- Raw array export/import (`.npy`-compatible where feasible) for oracle
-  testing and interchange.
-- JSON for metadata, statistics and agent communication. Every CLI command
-  supports `--json`.
-- STAC: search by bbox, time range, collection and cloud cover; typed
-  asset access; signed-URL handling delegated to the caller.
+## 11. Non-goals
 
-## 5. Errors and effects
-
-All public functions declare `needs` (capabilities) and `fails` (typed
-errors). Errors carry a machine-readable code, a human message and, where
-possible, the fix. No panics on user data: malformed files, mismatched
-grids and empty selections are typed errors.
-
-## 6. CLI
-
-`capillary` commands: `info`, `ndvi` (and other indices), `stats`,
-`zonal`, `timeseries`, `search` (STAC), `convert`, `bench`. Each command
-is a thin wrapper over the library API and supports `--json`.
-
-## 7. Agent surface
-
-- `llms.txt` and a machine-readable API manifest generated from signatures
-- MCP server exposing info/indices/stats/zonal/search as tools with typed
-  inputs and outputs
-- Errors designed to be acted on by an agent without human translation
-
-## 8. Compatibility
-
-- Numeric parity with GDAL/Rasterio for reading, and with NumPy/xarray for
-  array/grid semantics, verified by oracle tests.
-- Blood toolchain pinned per release; breaking Blood changes are absorbed
-  deliberately and recorded in CHANGELOG.md.
+- Full GDAL driver zoo; formats are added by demand with tests.
+- Cartographic rendering and map styling (tiles yes, styling no).
+- General linear algebra/FFT beyond geospatial kernels.
+- Distributed cluster execution in v1; single machine, many cores.
+- Reimplementing what upstream Blood projects already do well.

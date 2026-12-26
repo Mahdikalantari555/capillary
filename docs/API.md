@@ -4,6 +4,27 @@ This is the target public API. Signatures are illustrative Blood; the
 contract is the semantics. Each milestone in docs/ROADMAP.md turns part
 of this document into compiled, tested code and updates this file to match.
 
+## Geometry and CRS
+
+```blood
+geom.point(x, y, crs) / geom.polygon(rings, crs) / geom.from_wkt(text, crs)
+geometry.is_valid() / geometry.repair() -> (Geometry, RepairReport)
+geometry.intersects(other) / geometry.contains(other) / geometry.within(other)
+geometry.buffer(distance) / geometry.intersection(other) / geometry.union(other)
+geometry.area() / geometry.length() / geometry.centroid()
+crs.transform(geometry, target_crs) / crs.transform(grid, target_crs)
+```
+
+Operations between different CRSs fail until explicitly transformed.
+
+## Feature tables
+
+```blood
+feature.read_geojson(path) / feature.read_geopackage(path, layer)
+table.filter(expr) / table.spatial_join(other, predicate) / table.overlay(other, op)
+table.dissolve(by) / table.clip(mask) / table.nearest(other, k)
+```
+
 ## Arrays
 
 ```blood

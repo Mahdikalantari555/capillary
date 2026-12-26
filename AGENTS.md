@@ -8,10 +8,11 @@ writing code. Work milestone by milestone; do not skip ahead.
 
 1. **Blood only for the library and CLI.** Python appears only in oracle
    tests and benchmarks, never as a runtime dependency.
-2. **Do not write a GeoTIFF reader from scratch.** Depend on blood-geo's
-   `geoio` package (`github:adonm/blood-geo`, path `pkg/geoio`) for
-   GeoTIFF/COG I/O, and on `geo` for geometry/CRS where needed. If geoio
-   lacks something, open an issue or PR upstream instead of forking quietly.
+2. **Compose the ecosystem, do not fork it.** Depend on blood-geo
+   (`geo`, `geoio`, `pmtiles`) and geo-blood kernels where they meet the
+   spec. Capillary's own code is the unified data model, EO semantics,
+   execution engine and missing layers. Gaps are fixed upstream by PR with
+   tests, never by quiet forks.
 3. **Every numeric result is oracle-checked.** Compare against
    Rasterio/GDAL, NumPy or xarray on real Sentinel-2 data (see
    docs/TESTING.md). A feature without an oracle test is not done.

@@ -1,11 +1,17 @@
 # Capillary 🩸
 
-**Gridded Earth-observation data in Blood — the rasterio + xarray + NumPy
-stack, rebuilt agent-first.**
+**A complete, foundational geospatial library in Blood — raster and vector
+data, rebuilt agent-first.**
+
+Capillary is not a port of Python libraries. It is a ground-up geospatial
+foundation: typed geometry and grids, CRS, spatial indexing, format I/O,
+raster-vector operations, tiling, and Earth-observation semantics in one
+coherent, capability-typed system.
 
 A capillary is the smallest blood vessel: where exchange actually happens.
 It is also how water moves through soil and plants. Capillary moves
-satellite data into decisions about land, crops and water — with types and
+geospatial data — satellite scenes, field boundaries, networks, terrain —
+into decisions about land, crops, water and cities — with types and
 effects that make the classic remote-sensing mistakes unrepresentable:
 mixed-up bands, silent nodata, wrong units, lost CRS, unmasked clouds,
 and arrays whose dimensions nobody can name.
@@ -44,25 +50,26 @@ plausible, wrong number. Capillary's bet:
    signature, a JSON form, and errors that say what to fix. An MCP server
    exposes the same operations to agents.
 
-## What it replaces, honestly
+## What it covers
 
-Capillary does not aim to clone all of NumPy, xarray and rasterio. It aims
-to cover the Earth-observation core those tools are used for:
+The full geospatial core, raster and vector together:
 
-| Python today | Capillary |
+| Domain | Capillary |
 |---|---|
-| rasterio open/window/read | `capillary.io` GeoTIFF/COG windowed reads (via blood-geo `geoio`) |
-| NumPy arrays and ufuncs | `capillary.array` typed ND arrays, broadcasting, reductions |
-| xarray DataArray/Dataset | `capillary.grid` named dimensions, coordinates, alignment |
-| dask chunking | lazy chunk graph with deterministic scheduling |
-| rioxarray CRS handling | CRS as part of the grid type, explicit reprojection |
-| spectral index recipes | `capillary.indices` NDVI/NDWI/EVI/NDRE with masking |
-| zonal statistics scripts | `capillary.zonal` polygon statistics over time |
-| STAC clients | `capillary.stac` typed search and asset access |
-| notebooks | CLI + JSON + MCP for agents, examples for humans |
+| Geometry | Points, lines, polygons, multi-geometries, predicates, constructive ops, validity |
+| CRS | EPSG registry, transforms, datum handling, explicit reprojection |
+| Spatial indexing | R-Tree, H3, Hilbert ordering, tile addressing |
+| Raster | Typed ND arrays, named dimensions, coordinates, lazy chunked execution |
+| Vector data | Feature tables, attribute schemas, spatial joins, overlay |
+| Raster-vector | Zonal statistics, masking, rasterisation, sampling, contours |
+| Formats | GeoTIFF/COG, GeoJSON, FlatGeobuf, GeoPackage, Shapefile, GeoParquet, PMTiles/MBTiles |
+| Earth observation | Sentinel-2/Landsat scene model, spectral indices, cloud masking, STAC |
+| Tiling and serving | Vector/raster tiles, tile pyramids, range-request friendly layouts |
+| Agent surface | CLI, JSON, MCP, machine-readable API manifest |
 
-Out of scope for v1: general linear algebra, FFT, plotting, vector editing,
-and arbitrary GDAL drivers. See [docs/SPEC.md](docs/SPEC.md) for non-goals.
+Capillary composes the existing Blood geospatial ecosystem (blood-geo,
+geo-blood) where it is strong, fixes gaps upstream, and adds the missing
+unified data model and semantics. See [docs/SPEC.md](docs/SPEC.md).
 
 ## Example (target API)
 

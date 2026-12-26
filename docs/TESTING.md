@@ -13,6 +13,10 @@ data, before any claim is made.
 | Zonal statistics | Rasterio + shapely |
 | Indices and masking | NumPy reference implementation |
 | STAC search | Recorded catalogue responses |
+| Geometry predicates/constructive ops | GEOS via Shapely |
+| CRS transforms | PROJ via pyproj |
+| Spatial joins/overlay | GeoPandas/Shapely |
+| Vector formats and tiles | GDAL/ogr, tippecanoe where applicable |
 
 Integer results must match exactly. Float results state their tolerance
 in the test and justify it (summation order, resampling).

@@ -1,88 +1,96 @@
 # Roadmap
 
-Each milestone is independently useful, oracle-tested and benchmarked.
-Do not start a milestone before the previous one's acceptance criteria pass.
+A real plan: phased, each phase independently useful, oracle-tested and
+benchmarked. Estimates assume one focused developer-agent pair; they are
+planning aids, not promises. No phase starts before the previous phase's
+acceptance criteria pass.
 
-## M0 — Skeleton
+## Phase 0 — Foundations (weeks 1–2)
 
-Workspace, pinned Blood toolchain, CI, package layout from
-docs/ARCHITECTURE.md, `capillary --version`.
+Workspace, pinned Blood toolchain, CI, package skeleton, error/provenance
+types, conformance test harness with recorded fixtures.
 
-Acceptance: `blood check/test/lint` clean in CI; README example compiles.
+Acceptance: CI green; README example compiles; oracle harness runs.
 
-## M1 — Arrays and validity
+## Phase 1 — Raster core (weeks 3–6)
 
-`capillary.array` with typed ND arrays, views, broadcasting, reductions.
-Validity type and propagation rules as pure functions.
+`capillary.array` and `capillary.grid`: typed ND arrays, named dimensions,
+coordinates, validity, alignment, statistics. GeoTIFF/COG reading through
+blood-geo `geoio` with pixel-exact Rasterio parity on Sentinel-2 bands.
 
-Acceptance: oracle tests vs NumPy for arithmetic/reductions; property
-tests for broadcasting and validity propagation.
+Acceptance: NumPy/xarray oracle tests; CRS mismatch fails loudly;
+windowed reads touch only intersecting tiles.
 
-## M2 — Grids
+## Phase 2 — Earth observation (weeks 7–10)
 
-Named dimensions, coordinates, CRS, affine transform, alignment with
-typed mismatch errors, statistics with validity counts.
+Sensor registry, Sentinel-2 scene model, reflectance scaling, SCL cloud
+masking, spectral indices with band validation. Landsat next.
 
-Acceptance: oracle tests vs xarray for sel/isel/align/stats on recorded
-grids; CRS mismatch fails loudly in a test.
+Acceptance: NDVI/masked statistics match oracle on real scenes; wrong-band
+index call is a typed error; benchmark vs rasterio+NumPy published.
 
-## M3 — GeoTIFF/COG I/O
+## Phase 3 — Vector core (weeks 11–16)
 
-`capillary.io` over blood-geo `geoio`: windowed reads, metadata, writing.
-Sentinel-2 band files (tiled, zstd, Predictor 2, uint16) read exactly.
+Geometry, validity, predicates, constructive operations, CRS transforms,
+spatial index, feature tables, spatial joins and overlay — composing
+blood-geo `geo`, filling gaps upstream.
 
-Acceptance: pixel-exact parity with Rasterio on recorded Sentinel-2 bands;
-windowed read touches only intersecting tiles; write/read roundtrip.
+Acceptance: Shapely/GEOS and PROJ oracle suites; invalid geometry is
+reported and repairable; spatial join benchmark vs GeoPandas.
 
-## M4 — Sentinel-2 scenes and indices
+## Phase 4 — Raster-vector and time series (weeks 17–20)
 
-Scene/band model, reflectance scaling, SCL cloud mask, NDVI/NDWI/EVI/NDRE
-with band validation and validity propagation.
+Zonal statistics, rasterisation, polygonisation, sampling, masking,
+multi-date time series with per-zone/date valid fractions.
 
-Acceptance: NDVI statistics match Rasterio/NumPy oracle on real scenes,
-with and without cloud masking; wrong-band index call fails in a test.
+Acceptance: parity with Rasterio/shapely oracle on recorded fields and
+96-date series; cloudy/empty zones reported explicitly.
 
-## M5 — Lazy chunked execution
+## Phase 5 — Formats and tiles (weeks 21–26)
 
-Chunk graph, fusion of elementwise chains, bounded memory, deterministic
-reductions, parallel scheduler.
+GeoJSON, FlatGeobuf, GeoPackage, Shapefile, GeoParquet; MVT, PMTiles,
+MBTiles, tile pyramids; ranged reads everywhere.
 
-Acceptance: identical results at 1 and N threads; memory budget respected
-on a scene larger than the budget; benchmark vs eager M4.
+Acceptance: roundtrip and conformance tests per format; a tile pipeline
+from raw data to PMTiles in one binary; fuzz corpora with no traps.
 
-## M6 — Zonal statistics and time series
+## Phase 6 — Execution engine (weeks 27–32)
 
-Polygon zonal stats and multi-date time series with per-zone/date valid
-fractions. GeoJSON polygon input via blood-geo `geo`.
+Lazy chunk graph, fusion, memory budget, deterministic parallel scheduler,
+WASM build of pure packages.
 
-Acceptance: parity with a Rasterio/shapely oracle on recorded fields and
-scenes; empty/cloudy zones reported explicitly.
+Acceptance: bit-identical results at 1 and N threads; budget respected on
+oversized scenes; WASM module with no imports; benchmark report.
 
-## M7 — STAC and remote COG
+## Phase 7 — STAC, CLI, MCP (weeks 33–36)
 
-STAC search, typed assets, ranged COG window reads over HTTP.
+STAC search, remote COG windows, full CLI with `--json`, MCP server,
+generated API manifest and `llms.txt`.
 
-Acceptance: search against a public STAC catalogue in an integration test
-(recorded responses for CI); remote window read fetches only needed tiles.
+Acceptance: an agent given only the manifest completes the documented
+zonal NDVI workflow; JSON schemas versioned and tested.
 
-## M8 — CLI, JSON and MCP
+## Phase 8 — 0.1 release and community (weeks 37–40)
 
-Full CLI from docs/API.md, `--json` everywhere, MCP server, `llms.txt`
-and generated API manifest.
+Documentation site, examples gallery, conformance suite published,
+benchmark report, tagged 0.1, announcement in the Blood community with
+honest caveats and an invitation to contribute.
 
-Acceptance: an agent given only the manifest can complete the documented
-NDVI zonal workflow; CLI JSON schemas are versioned and tested.
+Acceptance: external user can install, run examples and file issues
+against documented behaviour.
 
-## M9 — Hardening and 0.1 release
+## After 0.1
 
-Fuzz malformed GeoTIFF/STAC inputs, WASM build of pure packages,
-documentation site, benchmark report, tagged release.
+- 0.5: reprojection/warping polish, more sensors, classification helpers,
+  terrain and hydrology kernels with bloodsheds, DuckBlood interop.
+- 1.0: API stability commitment, full conformance suites, long-term
+  toolchain tracking, governance for upstream/downstream projects.
+- Ongoing: upstream PRs to blood-geo/geo-blood, Blood version tracking,
+  benchmark regression tracking in CI.
 
-Acceptance: no traps on fuzz corpus; WASM module loads with no imports;
-release notes with honest benchmark caveats.
+## Working rhythm
 
-## Later
-
-Landsat and generic sensor registry, reprojection/warping polish,
-additional indices, classification helpers, GPU kernels if Blood supports
-them, distributed execution only if a real user needs it.
+- Weekly: one milestone slice merged with oracle tests and changelog.
+- Per phase: benchmark note with method and caveats; community update.
+- Always: fixes go upstream where the code lives; Capillary never forks
+  quietly.
