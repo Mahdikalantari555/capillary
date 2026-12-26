@@ -1,0 +1,864 @@
+namespace flatgeobuf
+
+// FlatGeobuf reader/writer, own implementation: magic bytes,
+// FlatBuffers header and feature tables, packed Hilbert R-tree index
+// skipping on read (the writer emits no index, index_node_size = 0,
+// which every reader accepts). Geometry types Point / LineString /
+// Polygon / MultiPoint / MultiLineString / MultiPolygon, XY only.
+// Properties decode per the header column schema. Unsupported
+// geometry or column types fail with typed errors, never with
+// silently wrong coordinates or values.
+//
+// Geometry type codes follow the FlatGeobuf schema:
+// 1 Point, 2 LineString, 3 Polygon, 4 MultiPoint,
+// 5 MultiLineString, 6 MultiPolygon.
+// Column type codes: 0 Byte, 1 UByte, 2 Bool, 3 Short, 4 UShort,
+// 5 Int, 6 UInt, 7 Long, 8 ULong, 9 Float, 10 Double, 11 String,
+// 12 Json, 13 DateTime, 14 Binary.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadMagic
+    Truncated
+    Malformed
+    UnsupportedGeometry
+    UnsupportedColumn
+}
+
+pub struct Column {
+    pub name: str
+    pub type_code: u64
+}
+
+pub struct Header {
+    pub name: str
+    pub geometry_type: u64
+    pub features_count: u64
+    pub index_node_size: u64
+    pub epsg: u64
+    pub envelope: Vec<f64>
+    pub columns: Vec<Column>
+}
+
+/// Decoded geometry. Point: rings[0][0]. LineString: rings[0] is the
+/// vertex list. Polygon: rings[0] exterior, rest holes. Multi types
+/// carry one Geometry per part in `parts` (rings empty).
+pub struct Geometry {
+    pub kind: u64
+    pub rings: Vec<Vec<geom.Point>>
+    pub parts: Vec<Geometry>
+}
+
+pub enum Value {
+    Text(str)
+    Integer(i64)
+    Number(f64)
+    Bool(bool)
+    Binary(Vec<u8>)
+}
+
+pub struct Property {
+    pub column: u64
+    pub value: Value
+}
+
+pub struct Feature {
+    pub geometry: Geometry
+    pub properties: Vec<Property>
+}
+
+pub struct Dataset {
+    pub header: Header
+    pub features: Vec<Feature>
+}
+
+// --- scalar reads (little-endian, bounds-checked by callers) ---
+
+priv fn u16_at(bytes: [u8], at: u64) -> u64 {
+    if at + 2 > bytes.len() { return 0 }
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+}
+
+priv fn u32_at(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 {
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() << (8 * i) }
+    }
+    v
+}
+
+priv fn u64_at(bytes: [u8], at: u64) -> u64 {
+    u32_at(bytes, at) + u32_at(bytes, at + 4) * 4294967296
+}
+
+priv fn i64_bits(v: u64) -> i64 {
+    if v >= 9223372036854775808 {
+        // -(2^64 - v), computed without overflowing i64.
+        -((18446744073709551615 - v).to_i64()) - 1
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn f64_at(bytes: [u8], at: u64) -> f64 {
+    std.f64.from_bits(u64_at(bytes, at))
+}
+
+// --- FlatBuffers table access ---
+
+// Field position inside a table, or None when the field is absent
+// (caller then applies the schema default).
+priv fn field_pos(bytes: [u8], table: u64, field: u64) -> Option<u64> {
+    if table + 4 > bytes.len() { return .None }
+    let raw_soff = u32_at(bytes, table)
+    let soff = if raw_soff >= 2147483648 {
+        raw_soff.to_i64() - 4294967296
+    } else {
+        raw_soff.to_i64()
+    }
+    let vtable = (table.to_i64() - soff).to_u64()
+    if vtable + 4 > bytes.len() { return .None }
+    let vlen = u16_at(bytes, vtable)
+    if 4 + field * 2 + 2 > vlen { return .None }
+    let offset = u16_at(bytes, vtable + 4 + field * 2)
+    if offset == 0 { return .None }
+    .Some(table + offset)
+}
+
+priv fn deref(bytes: [u8], pos: u64) -> u64 {
+    pos + u32_at(bytes, pos)
+}
+
+priv fn read_string(bytes: [u8], table: u64, field: u64) -> str {
+    let pos = field_pos(bytes, table, field)
+    if pos is .None { return "" }
+    let target = deref(bytes, pos ?? 0)
+    let len = u32_at(bytes, target)
+    if target + 4 + len > bytes.len() { return "" }
+    let slice: Vec<u8> = Vec.with_capacity(len)
+    for i in 0..len { slice.push(bytes[target + 4 + i]) }
+    str.from_utf8(slice) ?? ""
+}
+
+// Vector header position (length word) for a vector field.
+priv fn vector_at(bytes: [u8], table: u64, field: u64) -> Option<u64> {
+    let pos = field_pos(bytes, table, field)
+    if pos is .None { return .None }
+    .Some(deref(bytes, pos ?? 0))
+}
+
+priv fn scalar_u64(
+    bytes: [u8], table: u64, field: u64, size: u64, fallback: u64,
+) -> u64 {
+    let pos = field_pos(bytes, table, field)
+    if pos is .None { return fallback }
+    let at = pos ?? 0
+    if size == 1 {
+        if at < bytes.len() { bytes[at].to_u64() } else { fallback }
+    } else if size == 2 {
+        u16_at(bytes, at)
+    } else if size == 4 {
+        u32_at(bytes, at)
+    } else {
+        u64_at(bytes, at)
+    }
+}
+
+// --- header parsing ---
+
+priv fn parse_header(bytes: [u8], start: u64, len: u64) -> Result<Header, Error> {
+    if start + len > bytes.len() || len < 4 { return .Err(.Truncated) }
+    let table = start + u32_at(bytes, start)
+    if table >= start + len { return .Err(.Malformed) }
+    let envelope: Vec<f64> = Vec.with_capacity(4)
+    let env_vec = vector_at(bytes, table, 1)
+    if env_vec is .Some(vec) {
+        let n = u32_at(bytes, vec)
+        for i in 0..n { envelope.push(f64_at(bytes, vec + 4 + i * 8)) }
+    }
+    let columns: Vec<Column> = Vec.with_capacity(8)
+    let col_vec = vector_at(bytes, table, 7)
+    if col_vec is .Some(vec) {
+        let n = u32_at(bytes, vec)
+        for i in 0..n {
+            let elem = vec + 4 + i * 4
+            let col_table = deref(bytes, elem)
+            columns.push(Column {
+                name: read_string(bytes, col_table, 0)
+                type_code: scalar_u64(bytes, col_table, 1, 1, 0)
+            })
+        }
+    }
+    let epsg: u64 = 0
+    let crs_pos = field_pos(bytes, table, 10)
+    if crs_pos is .Some(pos) {
+        let crs_table = deref(bytes, pos)
+        epsg = scalar_u64(bytes, crs_table, 1, 4, 0)
+    }
+    .Ok(Header {
+        name: read_string(bytes, table, 0)
+        geometry_type: scalar_u64(bytes, table, 2, 1, 0)
+        features_count: scalar_u64(bytes, table, 8, 8, 0)
+        index_node_size: scalar_u64(bytes, table, 9, 2, 16)
+        epsg
+        envelope
+        columns
+    })
+}
+
+// Packed Hilbert R-tree size in bytes: 40 bytes per node
+// (4 f64 bounds + u64 offset), levels shrinking by node size.
+priv fn index_bytes(features_count: u64, node_size: u64) -> u64 {
+    if features_count == 0 || node_size == 0 { return 0 }
+    // GDAL/flatgeobuf packed tree: leaf level plus each parent level
+    // up to and including the root (a lone feature still gets a root).
+    let n = features_count
+    let nodes = n
+    while true {
+        n = (n + node_size - 1) / node_size
+        nodes += n
+        if n == 1 { break }
+    }
+    nodes * 40
+}
+
+// --- geometry parsing ---
+
+priv fn parse_geometry(
+    bytes: [u8], table: u64, inherited_type: u64,
+) -> Result<Geometry, Error> {
+    let kind = scalar_u64(bytes, table, 6, 1, inherited_type)
+    if kind < 1 || kind > 6 { return .Err(.UnsupportedGeometry) }
+    let parts: Vec<Geometry> = Vec.with_capacity(4)
+    let parts_vec = vector_at(bytes, table, 7)
+    if parts_vec is .Some(vec) {
+        let n = u32_at(bytes, vec)
+        for i in 0..n {
+            let elem = vec + 4 + i * 4
+            let part_table = deref(bytes, elem)
+            // Part kind defaults: MultiPoint->Point, MultiLineString->
+            // LineString, MultiPolygon->Polygon.
+            let part_kind = if kind >= 4 { kind - 3 } else { kind }
+            parts.push(parse_geometry(bytes, part_table, part_kind)?)
+        }
+        return .Ok(Geometry { kind, rings: [], parts })
+    }
+    let xy_vec = vector_at(bytes, table, 1)
+    if xy_vec is .None {
+        return .Ok(Geometry { kind, rings: [], parts })
+    }
+    let vec = xy_vec ?? 0
+    let count = u32_at(bytes, vec)
+    if vec + 4 + count * 8 > bytes.len() { return .Err(.Truncated) }
+    let points: Vec<geom.Point> = Vec.with_capacity(count / 2)
+    let i: u64 = 0
+    while i + 1 < count {
+        points.push(geom.Point {
+            x: f64_at(bytes, vec + 4 + i * 8)
+            y: f64_at(bytes, vec + 4 + (i + 1) * 8)
+        })
+        i += 2
+    }
+    let rings: Vec<Vec<geom.Point>> = Vec.with_capacity(4)
+    let ends_vec = vector_at(bytes, table, 0)
+    if ends_vec is .Some(evec) {
+        let n = u32_at(bytes, evec)
+        let start: u64 = 0
+        for e in 0..n {
+            let end = u32_at(bytes, evec + 4 + e * 4)
+            if end > points.len() || end < start { return .Err(.Malformed) }
+            let ring: Vec<geom.Point> = Vec.with_capacity(end - start)
+            for p in start..end { ring.push(points[p]) }
+            rings.push(ring)
+            start = end
+        }
+    } else if points.len() > 0 {
+        rings.push(points)
+    }
+    .Ok(Geometry { kind, rings, parts })
+}
+
+// --- properties parsing ---
+
+priv fn parse_properties(
+    bytes: [u8], table: u64, columns: [Column],
+) -> Result<Vec<Property>, Error> {
+    let out: Vec<Property> = Vec.with_capacity(columns.len())
+    let vec_opt = vector_at(bytes, table, 1)
+    if vec_opt is .None { return .Ok(out) }
+    let vec = vec_opt ?? 0
+    let len = u32_at(bytes, vec)
+    let data = vec + 4
+    if data + len > bytes.len() { return .Err(.Truncated) }
+    let at = data
+    let limit = data + len
+    while at + 2 <= limit {
+        let column = u16_at(bytes, at)
+        at += 2
+        if column >= columns.len() { return .Err(.Malformed) }
+        let type_code = columns[column].type_code
+        if type_code == 0 {
+            // Byte (signed)
+            if at + 1 > limit { return .Err(.Truncated) }
+            let v = bytes[at].to_u64()
+            out.push(Property {
+                column
+                value: .Integer(if v >= 128 { v.to_i64() - 256 } else { v.to_i64() })
+            })
+            at += 1
+        } else if type_code == 1 {
+            if at + 1 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Integer(bytes[at].to_i64()) })
+            at += 1
+        } else if type_code == 2 {
+            if at + 1 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Bool(bytes[at] != 0) })
+            at += 1
+        } else if type_code == 3 {
+            if at + 2 > limit { return .Err(.Truncated) }
+            let v = u16_at(bytes, at)
+            out.push(Property {
+                column
+                value: .Integer(if v >= 32768 { v.to_i64() - 65536 } else { v.to_i64() })
+            })
+            at += 2
+        } else if type_code == 4 {
+            if at + 2 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Integer(u16_at(bytes, at).to_i64()) })
+            at += 2
+        } else if type_code == 5 {
+            if at + 4 > limit { return .Err(.Truncated) }
+            let v = u32_at(bytes, at)
+            out.push(Property {
+                column
+                value: .Integer(if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() })
+            })
+            at += 4
+        } else if type_code == 6 {
+            if at + 4 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Integer(u32_at(bytes, at).to_i64()) })
+            at += 4
+        } else if type_code == 7 {
+            if at + 8 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Integer(i64_bits(u64_at(bytes, at))) })
+            at += 8
+        } else if type_code == 8 {
+            if at + 8 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Integer(i64_bits(u64_at(bytes, at))) })
+            at += 8
+        } else if type_code == 9 {
+            if at + 4 > limit { return .Err(.Truncated) }
+            let v = std.f32.from_bits(u32_at(bytes, at).to_u32())
+            out.push(Property { column, value: .Number(v.to_f64()) })
+            at += 4
+        } else if type_code == 10 {
+            if at + 8 > limit { return .Err(.Truncated) }
+            out.push(Property { column, value: .Number(f64_at(bytes, at)) })
+            at += 8
+        } else if type_code >= 11 && type_code <= 14 {
+            if at + 4 > limit { return .Err(.Truncated) }
+            let n = u32_at(bytes, at)
+            at += 4
+            if at + n > limit { return .Err(.Truncated) }
+            let slice: Vec<u8> = Vec.with_capacity(n)
+            for i in 0..n { slice.push(bytes[at + i]) }
+            at += n
+            if type_code == 14 {
+                out.push(Property { column, value: .Binary(slice) })
+            } else {
+                out.push(Property {
+                    column
+                    value: .Text(str.from_utf8(slice) ?? "")
+                })
+            }
+        } else {
+            return .Err(.UnsupportedColumn)
+        }
+    }
+    .Ok(out)
+}
+
+/// Parse a whole FlatGeobuf file.
+pub fn parse(bytes: [u8]) -> Result<Dataset, Error> {
+    if bytes.len() < 12 { return .Err(.Truncated) }
+    // Magic: "fgb" 0x03 "fgb" version byte.
+    if bytes[0] != 102 || bytes[1] != 103 || bytes[2] != 98 || bytes[3] != 3
+        || bytes[4] != 102 || bytes[5] != 103 || bytes[6] != 98 {
+        return .Err(.BadMagic)
+    }
+    let header_len = u32_at(bytes, 8)
+    let header = parse_header(bytes, 12, header_len)?
+    let at = 12 + header_len + index_bytes(header.features_count, header.index_node_size)
+    if at > bytes.len() { return .Err(.Truncated) }
+    let columns = header.columns.clone()
+    let features: Vec<Feature> = Vec.with_capacity(header.features_count)
+    while at + 4 <= bytes.len() {
+        let feature_len = u32_at(bytes, at)
+        let start = at + 4
+        if start + feature_len > bytes.len() { return .Err(.Truncated) }
+        let table = start + u32_at(bytes, start)
+        let geometry = if field_pos(bytes, table, 0) is .Some(pos) {
+            parse_geometry(bytes, deref(bytes, pos), header.geometry_type)?
+        } else {
+            Geometry { kind: header.geometry_type, rings: [], parts: [] }
+        }
+        let properties = parse_properties(bytes, table, columns.view_of())?
+        features.push(Feature { geometry, properties })
+        at = start + feature_len
+    }
+    .Ok(Dataset { header, features })
+}
+
+// --- FlatBuffers writing (forward builder) ---
+// Tables are reserved first, children appended after, field uoffsets
+// patched; the vtable is written last and the table's soffset points
+// back (or forward) to it. No index is emitted.
+
+priv fn align_buf(mut buf: Vec<u8>, alignment: u64) {
+    while buf.len() % alignment != 0 { buf.push(0) }
+}
+
+priv fn push_u16(mut buf: Vec<u8>, v: u64) {
+    for i in 0..2 { buf.push(((v >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_u32(mut buf: Vec<u8>, v: u64) {
+    for i in 0..4 { buf.push(((v >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_u64(mut buf: Vec<u8>, v: u64) {
+    for i in 0..8 { buf.push(((v >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_f64(mut buf: Vec<u8>, v: f64) {
+    push_u64(mut buf, v.to_bits())
+}
+
+priv fn patch_u32(mut buf: Vec<u8>, at: u64, v: u64) {
+    for i in 0..4 { buf[at + i] = ((v >> (8 * i)) % 256).to_u8() }
+}
+
+priv fn patch_scalar(mut buf: Vec<u8>, at: u64, v: u64, size: u64) {
+    for i in 0..size { buf[at + i] = ((v >> (8 * i)) % 256).to_u8() }
+}
+
+struct TableBuild {
+    table: u64
+    field_positions: Vec<u64>
+    field_offsets: Vec<u64>
+    present: Vec<bool>
+    object_size: u64
+}
+
+// Reserve a table. `sizes`/`present` are per field id; fields are
+// laid out largest-first so every scalar keeps its alignment.
+priv fn start_table(
+    mut buf: Vec<u8>, sizes: [u64], present: [bool],
+) -> TableBuild {
+    align_buf(mut buf, 8)
+    let table = buf.len()
+    let offsets: Vec<u64> = Vec.with_capacity(sizes.len())
+    for _i in 0..sizes.len() { offsets.push(0) }
+    let cursor: u64 = 4
+    let size_order: Vec<u64> = [8, 4, 2, 1]
+    for s in 0..size_order.len() {
+        for f in 0..sizes.len() {
+            if present[f] && sizes[f] == size_order[s] {
+                while cursor % sizes[f] != 0 { cursor += 1 }
+                offsets[f] = cursor
+                cursor += sizes[f]
+            }
+        }
+    }
+    while cursor % 4 != 0 { cursor += 1 }
+    for _i in 0..cursor { buf.push(0) }
+    let positions: Vec<u64> = Vec.with_capacity(sizes.len())
+    for f in 0..sizes.len() { positions.push(table + offsets[f]) }
+    let present_copy: Vec<bool> = Vec.with_capacity(present.len())
+    for f in 0..present.len() { present_copy.push(present[f]) }
+    TableBuild {
+        table
+        field_positions: positions
+        field_offsets: offsets
+        present: present_copy
+        object_size: cursor
+    }
+}
+
+priv fn finish_table(mut buf: Vec<u8>, build: TableBuild) {
+    align_buf(mut buf, 2)
+    let vtable = buf.len()
+    push_u16(mut buf, 4 + build.present.len() * 2)
+    push_u16(mut buf, build.object_size)
+    for f in 0..build.present.len() {
+        push_u16(mut buf, if build.present[f] { build.field_offsets[f] } else { 0 })
+    }
+    // soffset = table - vtable (signed, may be negative here).
+    let soff = build.table.to_i64() - vtable.to_i64()
+    let bits = if soff >= 0 { soff.to_u64() } else { 4294967296 - (-soff).to_u64() }
+    patch_u32(mut buf, build.table, bits)
+}
+
+priv fn set_offset_field(mut buf: Vec<u8>, build: TableBuild, field: u64, target: u64) {
+    let pos = build.field_positions[field]
+    patch_u32(mut buf, pos, target - pos)
+}
+
+priv fn create_string(mut buf: Vec<u8>, text: str) -> u64 {
+    align_buf(mut buf, 4)
+    let pos = buf.len()
+    let bytes = std.bytes.of_str(text)
+    push_u32(mut buf, bytes.len())
+    for i in 0..bytes.len() { buf.push(bytes[i]) }
+    buf.push(0)
+    align_buf(mut buf, 4)
+    pos
+}
+
+priv fn create_vector_f64(mut buf: Vec<u8>, values: [f64]) -> u64 {
+    // Elements follow the length word, so start at 4 mod 8 to keep
+    // the doubles 8-aligned.
+    while (buf.len() + 4) % 8 != 0 { buf.push(0) }
+    let pos = buf.len()
+    push_u32(mut buf, values.len())
+    for i in 0..values.len() { push_f64(mut buf, values[i]) }
+    pos
+}
+
+priv fn create_vector_u32(mut buf: Vec<u8>, values: [u64]) -> u64 {
+    align_buf(mut buf, 4)
+    let pos = buf.len()
+    push_u32(mut buf, values.len())
+    for i in 0..values.len() { push_u32(mut buf, values[i]) }
+    pos
+}
+
+priv fn create_vector_u8(mut buf: Vec<u8>, values: [u8]) -> u64 {
+    align_buf(mut buf, 4)
+    let pos = buf.len()
+    push_u32(mut buf, values.len())
+    for i in 0..values.len() { buf.push(values[i]) }
+    align_buf(mut buf, 4)
+    pos
+}
+
+// Reserve a vector of table offsets; elements patched after each
+// child table is built. Returns (vector pos, element positions).
+priv fn reserve_vector_offsets(
+    mut buf: Vec<u8>, count: u64,
+) -> (u64, Vec<u64>) {
+    align_buf(mut buf, 4)
+    let pos = buf.len()
+    push_u32(mut buf, count)
+    let elems: Vec<u64> = Vec.with_capacity(count)
+    for _i in 0..count {
+        elems.push(buf.len())
+        push_u32(mut buf, 0)
+    }
+    (pos, elems)
+}
+
+priv fn build_column(mut buf: Vec<u8>, column: Column) -> u64 {
+    let sizes: Vec<u64> = [4, 1]
+    let present: Vec<bool> = [true, true]
+    let build = start_table(mut buf, sizes.view_of(), present.view_of())
+    patch_scalar(mut buf, build.field_positions[1], column.type_code, 1)
+    let name_pos = create_string(mut buf, column.name)
+    set_offset_field(mut buf, build, 0, name_pos)
+    finish_table(mut buf, build)
+    build.table
+}
+
+priv fn build_crs(mut buf: Vec<u8>, epsg: u64) -> u64 {
+    let sizes: Vec<u64> = [4, 4]
+    let present: Vec<bool> = [true, true]
+    let build = start_table(mut buf, sizes.view_of(), present.view_of())
+    patch_scalar(mut buf, build.field_positions[1], epsg, 4)
+    let org_pos = create_string(mut buf, "EPSG")
+    set_offset_field(mut buf, build, 0, org_pos)
+    finish_table(mut buf, build)
+    build.table
+}
+
+priv fn build_header(mut buf: Vec<u8>, header: Header, features_count: u64) -> u64 {
+    // Fields: 0 name, 1 envelope, 2 geometry_type, 7 columns,
+    // 8 features_count, 9 index_node_size (=0, no index), 10 crs.
+    let sizes: Vec<u64> = [4, 4, 1, 1, 1, 1, 1, 4, 8, 2, 4]
+    let present: Vec<bool> = [
+        header.name.len() > 0, header.envelope.len() > 0, true,
+        false, false, false, false, header.columns.len() > 0,
+        true, true, header.epsg > 0,
+    ]
+    let build = start_table(mut buf, sizes.view_of(), present.view_of())
+    patch_scalar(mut buf, build.field_positions[2], header.geometry_type, 1)
+    patch_scalar(mut buf, build.field_positions[8], features_count, 8)
+    patch_scalar(mut buf, build.field_positions[9], 0, 2)
+    if header.name.len() > 0 {
+        let pos = create_string(mut buf, header.name)
+        set_offset_field(mut buf, build, 0, pos)
+    }
+    if header.envelope.len() > 0 {
+        let pos = create_vector_f64(mut buf, header.envelope.view_of())
+        set_offset_field(mut buf, build, 1, pos)
+    }
+    if header.columns.len() > 0 {
+        let (vec_pos, elems) = reserve_vector_offsets(mut buf, header.columns.len())
+        set_offset_field(mut buf, build, 7, vec_pos)
+        for i in 0..header.columns.len() {
+            let col_table = build_column(mut buf, header.columns[i].clone())
+            patch_u32(mut buf, elems[i], col_table - elems[i])
+        }
+    }
+    if header.epsg > 0 {
+        let crs_table = build_crs(mut buf, header.epsg)
+        set_offset_field(mut buf, build, 10, crs_table)
+    }
+    finish_table(mut buf, build)
+    build.table
+}
+
+priv fn build_geometry(mut buf: Vec<u8>, geometry: Geometry) -> u64 {
+    // Fields: 0 ends, 1 xy, 6 type, 7 parts.
+    let has_parts = geometry.parts.len() > 0
+    let sizes: Vec<u64> = [4, 4, 4, 4, 4, 4, 1, 4]
+    let present: Vec<bool> = [
+        !has_parts && geometry.rings.len() > 1,
+        !has_parts && geometry.rings.len() > 0,
+        false, false, false, false, true, has_parts,
+    ]
+    let build = start_table(mut buf, sizes.view_of(), present.view_of())
+    patch_scalar(mut buf, build.field_positions[6], geometry.kind, 1)
+    if has_parts {
+        let (vec_pos, elems) = reserve_vector_offsets(mut buf, geometry.parts.len())
+        set_offset_field(mut buf, build, 7, vec_pos)
+        for i in 0..geometry.parts.len() {
+            let part_table = build_geometry(mut buf, geometry.parts[i].clone())
+            patch_u32(mut buf, elems[i], part_table - elems[i])
+        }
+    } else if geometry.rings.len() > 0 {
+        if geometry.rings.len() > 1 {
+            let ends: Vec<u64> = Vec.with_capacity(geometry.rings.len())
+            let cumulative: u64 = 0
+            for r in 0..geometry.rings.len() {
+                cumulative += geometry.rings[r].len()
+                ends.push(cumulative)
+            }
+            let pos = create_vector_u32(mut buf, ends.view_of())
+            set_offset_field(mut buf, build, 0, pos)
+        }
+        let xy: Vec<f64> = Vec.with_capacity(64)
+        for r in 0..geometry.rings.len() {
+            for i in 0..geometry.rings[r].len() {
+                xy.push(geometry.rings[r][i].x)
+                xy.push(geometry.rings[r][i].y)
+            }
+        }
+        let pos = create_vector_f64(mut buf, xy.view_of())
+        set_offset_field(mut buf, build, 1, pos)
+    }
+    finish_table(mut buf, build)
+    build.table
+}
+
+priv fn encode_properties(
+    feature: Feature, columns: [Column],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    for p in 0..feature.properties.len() {
+        let property = feature.properties[p].clone()
+        if property.column >= columns.len() { continue }
+        let type_code = columns[property.column].type_code
+        push_u16(mut out, property.column)
+        if type_code == 2 {
+            let v = if property.value is .Bool(b) { b } else { false }
+            out.push(if v { 1 } else { 0 })
+        } else if type_code == 9 || type_code == 10 {
+            let v = if property.value is .Number(n) {
+                n
+            } else if property.value is .Integer(i) {
+                i.to_f64()
+            } else {
+                0.0
+            }
+            if type_code == 9 {
+                push_u32(mut out, v.to_f32().to_bits().to_u64())
+            } else {
+                push_f64(mut out, v)
+            }
+        } else if type_code >= 11 && type_code <= 13 {
+            let text = if property.value is .Text(t) { t } else { "" }
+            let bytes = std.bytes.of_str(text)
+            push_u32(mut out, bytes.len())
+            for i in 0..bytes.len() { out.push(bytes[i]) }
+        } else if type_code == 14 {
+            let data = if property.value is .Binary(d) { d } else { [] }
+            push_u32(mut out, data.len())
+            for i in 0..data.len() { out.push(data[i]) }
+        } else {
+            // Integer family, width by type code.
+            let v = if property.value is .Integer(i) {
+                i
+            } else if property.value is .Number(n) {
+                n.to_i64()
+            } else {
+                0
+            }
+            let bits = if v >= 0 { v.to_u64() } else { 18446744073709551615 - (-v - 1).to_u64() }
+            let size: u64 = if type_code <= 1 {
+                1
+            } else if type_code <= 4 {
+                2
+            } else if type_code <= 6 {
+                4
+            } else {
+                8
+            }
+            for i in 0..size { out.push(((bits >> (8 * i)) % 256).to_u8()) }
+        }
+    }
+    out
+}
+
+priv fn build_feature(
+    mut buf: Vec<u8>, feature: Feature, columns: [Column],
+) -> u64 {
+    let props = encode_properties(feature.clone(), columns)
+    let sizes: Vec<u64> = [4, 4]
+    let present: Vec<bool> = [true, props.len() > 0]
+    let build = start_table(mut buf, sizes.view_of(), present.view_of())
+    let geometry_table = build_geometry(mut buf, feature.geometry.clone())
+    set_offset_field(mut buf, build, 0, geometry_table)
+    if props.len() > 0 {
+        let pos = create_vector_u8(mut buf, props.view_of())
+        set_offset_field(mut buf, build, 1, pos)
+    }
+    finish_table(mut buf, build)
+    build.table
+}
+
+// One length-prefixed FlatBuffer: root uoffset + table tree.
+priv fn build_buffer_header(header: Header, features_count: u64) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(256)
+    push_u32(mut buf, 0)
+    let table = build_header(mut buf, header, features_count)
+    patch_u32(mut buf, 0, table)
+    buf
+}
+
+priv fn build_buffer_feature(feature: Feature, columns: [Column]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(256)
+    push_u32(mut buf, 0)
+    let table = build_feature(mut buf, feature, columns)
+    patch_u32(mut buf, 0, table)
+    buf
+}
+
+/// Serialise a dataset as FlatGeobuf (no spatial index).
+pub fn write(dataset: Dataset) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1024)
+    let magic: Vec<u8> = [102, 103, 98, 3, 102, 103, 98, 0]
+    for i in 0..8 { out.push(magic[i]) }
+    let header_buf = build_buffer_header(
+        dataset.header.clone(), dataset.features.len(),
+    )
+    push_u32(mut out, header_buf.len())
+    for i in 0..header_buf.len() { out.push(header_buf[i]) }
+    for f in 0..dataset.features.len() {
+        let feature_buf = build_buffer_feature(
+            dataset.features[f].clone(), dataset.header.columns.view_of(),
+        )
+        push_u32(mut out, feature_buf.len())
+        for i in 0..feature_buf.len() { out.push(feature_buf[i]) }
+    }
+    out
+}
+
+test "polygon with properties roundtrip" {
+    let outer: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 10.0 }, geom.Point { x: 0.0, y: 0.0 },
+    ]
+    let hole: Vec<geom.Point> = [
+        geom.Point { x: 2.0, y: 2.0 }, geom.Point { x: 4.0, y: 2.0 },
+        geom.Point { x: 4.0, y: 4.0 }, geom.Point { x: 2.0, y: 2.0 },
+    ]
+    let columns: Vec<Column> = [
+        Column { name: "name", type_code: 11 },
+        Column { name: "pop", type_code: 7 },
+        Column { name: "score", type_code: 10 },
+        Column { name: "flag", type_code: 2 },
+    ]
+    let feature = Feature {
+        geometry: Geometry { kind: 3, rings: [outer, hole], parts: [] }
+        properties: [
+            Property { column: 0, value: .Text("alpha") },
+            Property { column: 1, value: .Integer(10) },
+            Property { column: 2, value: .Number(1.5) },
+            Property { column: 3, value: .Bool(true) },
+        ]
+    }
+    let dataset = Dataset {
+        header: Header {
+            name: "zones", geometry_type: 3, features_count: 1,
+            index_node_size: 0, epsg: 32639,
+            envelope: [0.0, 0.0, 10.0, 10.0], columns
+        }
+        features: [feature]
+    }
+    let bytes = write(dataset)
+    assert bytes[0] == 102 && bytes[3] == 3
+    let back = parse(bytes.view_of())
+    assert back.is_ok()
+    if back is .Ok(ds) {
+        assert ds.header.geometry_type == 3
+        assert ds.header.epsg == 32639
+        assert ds.header.columns.len() == 4
+        assert ds.header.columns[0].name == "name"
+        assert ds.features.len() == 1
+        assert ds.features[0].geometry.rings.len() == 2
+        assert ds.features[0].geometry.rings[0][1].x == 10.0
+        assert ds.features[0].geometry.rings[1][1].x == 4.0
+        assert ds.features[0].properties.len() == 4
+        if ds.features[0].properties[0].value is .Text(t) {
+            assert t == "alpha"
+        } else {
+            assert false
+        }
+        if ds.features[0].properties[1].value is .Integer(i) {
+            assert i == 10
+        } else {
+            assert false
+        }
+    }
+}
+
+test "point and linestring roundtrip, bad magic rejected" {
+    let columns: Vec<Column> = [Column { name: "val", type_code: 5 }]
+    let point_feature = Feature {
+        geometry: Geometry {
+            kind: 1
+            rings: [[geom.Point { x: 1.0, y: 2.0 }]]
+            parts: []
+        }
+        properties: [Property { column: 0, value: .Integer(-3) }]
+    }
+    let dataset = Dataset {
+        header: Header {
+            name: "", geometry_type: 1, features_count: 1,
+            index_node_size: 0, epsg: 4326, envelope: [], columns
+        }
+        features: [point_feature]
+    }
+    let back = parse(write(dataset).view_of())
+    assert back.is_ok()
+    if back is .Ok(ds) {
+        assert ds.features[0].geometry.rings[0][0].y == 2.0
+        if ds.features[0].properties[0].value is .Integer(i) {
+            assert i == -3
+        } else {
+            assert false
+        }
+    }
+    let bad: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0]
+    assert parse(bad.view_of()).is_err()
+}

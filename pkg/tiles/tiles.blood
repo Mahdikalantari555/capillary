@@ -1,0 +1,101 @@
+namespace tiles
+
+// Slippy-map tile math and MVT (Mapbox Vector Tile) encoding of
+// point layers. No external dependency.
+
+@derive(Copy, Show)
+pub struct Tile {
+    pub z: u64
+    pub x: u64
+    pub y: u64
+}
+
+priv const PI: f64 = 3.141592653589793
+
+pub fn lonlat_to_tile(lon: f64, lat: f64, z: u64) -> Tile {
+    let n = std.f64.pow(2.0, z.to_f64())
+    let x = ((lon + 180.0) / 360.0 * n).floor()
+    let lat_rad = lat * PI / 180.0
+    let y = ((1.0 - std.f64.ln(std.f64.tan(lat_rad) + 1.0 / std.f64.cos(lat_rad)) / PI)
+        / 2.0 * n).floor()
+    Tile { z, x: x.to_u64(), y: y.to_u64() }
+}
+
+pub fn tile_bounds(t: Tile) -> (f64, f64, f64, f64) {
+    let n = std.f64.pow(2.0, t.z.to_f64())
+    let lon_min = t.x.to_f64() / n * 360.0 - 180.0
+    let lon_max = (t.x + 1).to_f64() / n * 360.0 - 180.0
+    let lat_max = mercator_lat(t.y.to_f64(), n)
+    let lat_min = mercator_lat((t.y + 1).to_f64(), n)
+    (lon_min, lat_min, lon_max, lat_max)
+}
+
+priv fn mercator_lat(y: f64, n: f64) -> f64 {
+    let v = PI * (1.0 - 2.0 * y / n)
+    (2.0 * std.f64.atan(std.f64.exp(v)) - PI / 2.0) * 180.0 / PI
+}
+
+// --- MVT protobuf encoding (point layer) ---
+
+priv fn varint(mut out: Vec<u8>, value_in: u64) {
+    let value = value_in
+    while value >= 128 {
+        out.push(((value % 128) + 128).to_u8())
+        value = value / 128
+    }
+    out.push(value.to_u8())
+}
+
+priv fn zigzag(v: i64) -> u64 {
+    if v >= 0 { (v * 2).to_u64() } else { ((-v) * 2 - 1).to_u64() }
+}
+
+/// Encode points (tile-local coordinates, extent 4096) as one MVT layer.
+pub fn encode_mvt_points(name: str, points: [geom.Point]) -> Vec<u8> {
+    let layer: Vec<u8> = Vec.with_capacity(256)
+    // field 15: version = 2
+    varint(mut layer, 15 * 8)
+    varint(mut layer, 2)
+    // field 1: name
+    varint(mut layer, 1 * 8 + 2)
+    let name_bytes = std.bytes.of_str(name)
+    varint(mut layer, name_bytes.len())
+    for i in 0..name_bytes.len() { layer.push(name_bytes[i]) }
+    // field 2: features
+    for p in 0..points.len() {
+        let feature: Vec<u8> = Vec.with_capacity(32)
+        // geometry: MoveTo dx dy, encoded as field 4 packed varints
+        let geometry: Vec<u8> = Vec.with_capacity(16)
+        varint(mut geometry, 1 + 1 * 8)
+        varint(mut geometry, zigzag(points[p].x.to_i64()))
+        varint(mut geometry, zigzag(points[p].y.to_i64()))
+        varint(mut feature, 4 * 8 + 2)
+        varint(mut feature, geometry.len())
+        for i in 0..geometry.len() { feature.push(geometry[i]) }
+        // type = POINT (1), field 1
+        varint(mut feature, 1 * 8)
+        varint(mut feature, 1)
+        varint(mut layer, 2 * 8 + 2)
+        varint(mut layer, feature.len())
+        for i in 0..feature.len() { layer.push(feature[i]) }
+    }
+    // field 5: extent = 4096
+    varint(mut layer, 5 * 8)
+    varint(mut layer, 4096)
+    // wrap: field 3 layers
+    let out: Vec<u8> = Vec.with_capacity(layer.len() + 8)
+    varint(mut out, 3 * 8 + 2)
+    varint(mut out, layer.len())
+    for i in 0..layer.len() { out.push(layer[i]) }
+    out
+}
+
+test "tile math and mvt encoding" {
+    let t = lonlat_to_tile(51.67, 32.65, 12)
+    let bounds = tile_bounds(t)
+    assert bounds.0 <= 51.67 && 51.67 <= bounds.2
+    assert bounds.1 <= 32.65 && 32.65 <= bounds.3
+    let points: Vec<geom.Point> = [geom.Point { x: 100.0, y: 200.0 }]
+    let mvt = encode_mvt_points("zones", points.view_of())
+    assert mvt.len() > 10
+}

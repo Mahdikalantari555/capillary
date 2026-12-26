@@ -1,0 +1,268 @@
+namespace wkb
+
+// Well-Known Binary geometry codec, own implementation.
+// Point / LineString / Polygon, little- and big-endian, ISO WKB
+// type codes 1/2/3 plus EWKB SRID flag on decode (and encode via
+// the *_srid variants). This is the geometry payload inside
+// GeoPackage blobs and the interchange form FlatGeobuf tooling
+// converts to. Unsupported types or dimensions fail with typed
+// errors, never with silently wrong coordinates.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated
+    BadByteOrder
+    UnsupportedType
+    UnsupportedDimension
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Point
+    LineString
+    Polygon
+}
+
+/// Decoded geometry. Point: rings[0][0]. LineString: rings[0] is the
+/// vertex list. Polygon: rings[0] exterior, rest holes. srid is 0
+/// when the payload carried no EWKB SRID.
+pub struct Geometry {
+    pub kind: Kind
+    pub srid: u64
+    pub rings: Vec<Vec<geom.Point>>
+}
+
+// --- encoding ---
+
+priv fn push_u32(mut out: Vec<u8>, v: u64, le: bool) {
+    for i in 0..4 {
+        let shift = if le { 8 * i } else { 8 * (3 - i) }
+        out.push(((v >> shift) % 256).to_u8())
+    }
+}
+
+priv fn push_f64(mut out: Vec<u8>, v: f64, le: bool) {
+    let bits = v.to_bits()
+    for i in 0..8 {
+        let shift = if le { 8 * i } else { 8 * (7 - i) }
+        out.push(((bits >> shift) % 256).to_u8())
+    }
+}
+
+priv fn header(mut out: Vec<u8>, type_code: u64, srid: u64, le: bool) {
+    out.push(if le { 1 } else { 0 })
+    let code = if srid > 0 { type_code + 536870912 } else { type_code }
+    push_u32(mut out, code, le)
+    if srid > 0 { push_u32(mut out, srid, le) }
+}
+
+priv fn push_points(mut out: Vec<u8>, points: [geom.Point], le: bool) {
+    push_u32(mut out, points.len(), le)
+    for i in 0..points.len() {
+        push_f64(mut out, points[i].x, le)
+        push_f64(mut out, points[i].y, le)
+    }
+}
+
+pub fn encode_point(p: geom.Point, le: bool) -> Vec<u8> {
+    encode_point_srid(p, 0, le)
+}
+
+pub fn encode_point_srid(p: geom.Point, srid: u64, le: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(21)
+    header(mut out, 1, srid, le)
+    push_f64(mut out, p.x, le)
+    push_f64(mut out, p.y, le)
+    out
+}
+
+pub fn encode_linestring(points: [geom.Point], le: bool) -> Vec<u8> {
+    encode_linestring_srid(points, 0, le)
+}
+
+pub fn encode_linestring_srid(points: [geom.Point], srid: u64, le: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(9 + points.len() * 16)
+    header(mut out, 2, srid, le)
+    push_points(mut out, points, le)
+    out
+}
+
+pub fn encode_polygon(rings: [Vec<geom.Point>], le: bool) -> Vec<u8> {
+    encode_polygon_srid(rings, 0, le)
+}
+
+pub fn encode_polygon_srid(rings: [Vec<geom.Point>], srid: u64, le: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    header(mut out, 3, srid, le)
+    push_u32(mut out, rings.len(), le)
+    for r in 0..rings.len() {
+        push_points(mut out, rings[r].view_of(), le)
+    }
+    out
+}
+
+pub fn encode(g: Geometry, le: bool) -> Vec<u8> {
+    if g.kind is .Point {
+        let p = if g.rings.len() > 0 && g.rings[0].len() > 0 {
+            g.rings[0][0]
+        } else {
+            geom.Point { x: 0.0, y: 0.0 }
+        }
+        return encode_point_srid(p, g.srid, le)
+    }
+    if g.kind is .LineString {
+        let empty: Vec<geom.Point> = []
+        let points = if g.rings.len() > 0 { g.rings[0].clone() } else { empty }
+        return encode_linestring_srid(points.view_of(), g.srid, le)
+    }
+    encode_polygon_srid(g.rings.view_of(), g.srid, le)
+}
+
+// --- decoding ---
+
+struct Cursor {
+    bytes: Vec<u8>
+    at: u64
+    le: bool
+}
+
+priv fn read_u32(mut c: Cursor) -> Result<u64, Error> {
+    if c.at + 4 > c.bytes.len() { return .Err(.Truncated) }
+    let v: u64 = 0
+    for i in 0..4 {
+        let shift = if c.le { 8 * i } else { 8 * (3 - i) }
+        v += c.bytes[c.at + i].to_u64() << shift
+    }
+    c.at += 4
+    .Ok(v)
+}
+
+priv fn read_f64(mut c: Cursor) -> Result<f64, Error> {
+    if c.at + 8 > c.bytes.len() { return .Err(.Truncated) }
+    let bits: u64 = 0
+    for i in 0..8 {
+        let shift = if c.le { 8 * i } else { 8 * (7 - i) }
+        bits += c.bytes[c.at + i].to_u64() << shift
+    }
+    c.at += 8
+    .Ok(std.f64.from_bits(bits))
+}
+
+priv fn read_points(mut c: Cursor) -> Result<Vec<geom.Point>, Error> {
+    let count = read_u32(mut c)?
+    if c.at + count * 16 > c.bytes.len() { return .Err(.Truncated) }
+    let points: Vec<geom.Point> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let x = read_f64(mut c)?
+        let y = read_f64(mut c)?
+        points.push(geom.Point { x, y })
+    }
+    .Ok(points)
+}
+
+pub fn decode(bytes: [u8]) -> Result<Geometry, Error> {
+    if bytes.len() < 5 { return .Err(.Truncated) }
+    let le = if bytes[0] == 1 {
+        true
+    } else if bytes[0] == 0 {
+        false
+    } else {
+        return .Err(.BadByteOrder)
+    }
+    let owned: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() { owned.push(bytes[i]) }
+    let c = Cursor { bytes: owned, at: 1, le }
+    let raw_type = read_u32(mut c)?
+    // EWKB flags: Z 0x80000000, M 0x40000000, SRID 0x20000000.
+    if raw_type >= 1073741824 { return .Err(.UnsupportedDimension) }
+    let has_srid = raw_type >= 536870912
+    let type_code = raw_type % 536870912
+    // ISO WKB dimension codes: 1000s Z, 2000s M, 3000s ZM.
+    if type_code >= 1000 { return .Err(.UnsupportedDimension) }
+    let srid = if has_srid { read_u32(mut c)? } else { 0 }
+    if type_code == 1 {
+        let x = read_f64(mut c)?
+        let y = read_f64(mut c)?
+        let ring: Vec<geom.Point> = [geom.Point { x, y }]
+        return .Ok(Geometry { kind: .Point, srid, rings: [ring] })
+    }
+    if type_code == 2 {
+        let points = read_points(mut c)?
+        return .Ok(Geometry { kind: .LineString, srid, rings: [points] })
+    }
+    if type_code == 3 {
+        let ring_count = read_u32(mut c)?
+        let rings: Vec<Vec<geom.Point>> = Vec.with_capacity(ring_count)
+        for _r in 0..ring_count {
+            rings.push(read_points(mut c)?)
+        }
+        return .Ok(Geometry { kind: .Polygon, srid, rings })
+    }
+    .Err(.UnsupportedType)
+}
+
+test "point roundtrip both endians" {
+    let p = geom.Point { x: 51.67, y: 32.65 }
+    let le_bytes = encode_point(p, true)
+    assert le_bytes.len() == 21
+    assert le_bytes[0] == 1
+    let back = decode(le_bytes.view_of())
+    assert back.is_ok()
+    let be_bytes = encode_point(p, false)
+    assert be_bytes[0] == 0
+    let back_be = decode(be_bytes.view_of())
+    assert back_be.is_ok()
+    if back_be is .Ok(g) {
+        assert g.kind is .Point
+        assert g.rings[0][0].x == 51.67
+        assert g.rings[0][0].y == 32.65
+    }
+}
+
+test "linestring and polygon with hole roundtrip" {
+    let line: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 1.5, y: 2.5 },
+        geom.Point { x: 3.0, y: 0.0 },
+    ]
+    let decoded = decode(encode_linestring(line.view_of(), true).view_of())
+    assert decoded.is_ok()
+    if decoded is .Ok(g) {
+        assert g.kind is .LineString
+        assert g.rings[0].len() == 3
+        assert g.rings[0][1].y == 2.5
+    }
+    let outer: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 10.0 }, geom.Point { x: 0.0, y: 0.0 },
+    ]
+    let hole: Vec<geom.Point> = [
+        geom.Point { x: 2.0, y: 2.0 }, geom.Point { x: 4.0, y: 2.0 },
+        geom.Point { x: 4.0, y: 4.0 }, geom.Point { x: 2.0, y: 2.0 },
+    ]
+    let rings: Vec<Vec<geom.Point>> = [outer, hole]
+    let decoded_poly = decode(encode_polygon(rings.view_of(), false).view_of())
+    assert decoded_poly.is_ok()
+    if decoded_poly is .Ok(g) {
+        assert g.kind is .Polygon
+        assert g.rings.len() == 2
+        assert g.rings[1][2].x == 4.0
+    }
+}
+
+test "ewkb srid roundtrip and typed errors" {
+    let bytes = encode_point_srid(geom.Point { x: 1.0, y: 2.0 }, 32639, true)
+    let decoded = decode(bytes.view_of())
+    assert decoded.is_ok()
+    if decoded is .Ok(g) {
+        assert g.srid == 32639
+        let reencoded = encode(g, true)
+        assert reencoded.len() == bytes.len()
+    }
+    let truncated: Vec<u8> = [1, 1, 0, 0]
+    assert decode(truncated.view_of()).is_err()
+    let bad_order: Vec<u8> = [7, 1, 0, 0, 0]
+    assert decode(bad_order.view_of()).is_err()
+    // MultiPolygon type 6 is not supported yet.
+    let multi: Vec<u8> = [1, 6, 0, 0, 0, 0, 0, 0, 0]
+    assert decode(multi.view_of()).is_err()
+}

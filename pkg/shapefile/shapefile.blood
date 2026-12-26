@@ -1,0 +1,156 @@
+namespace shapefile
+
+// ESRI Shapefile (.shp) polygon reader/writer, own implementation.
+// Geometry here; attributes (.dbf) live in dbf.blood.
+
+priv fn i32_be(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 {
+        v = v * 256
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() }
+    }
+    v
+}
+
+priv fn i32_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 {
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() << (8 * i) }
+    }
+    v
+}
+
+priv fn f64_le(bytes: [u8], at: u64) -> f64 {
+    let bits: u64 = 0
+    for i in 0..8 {
+        if at + i < bytes.len() { bits += bytes[at + i].to_u64() << (8 * i) }
+    }
+    std.f64.from_bits(bits)
+}
+
+/// Parse polygon rings from .shp bytes (shape type 5).
+pub fn parse_polygons(bytes: [u8]) -> Vec<Vec<geom.Point>> {
+    let rings: Vec<Vec<geom.Point>> = Vec.with_capacity(16)
+    if bytes.len() < 100 { return rings }
+    let at: u64 = 100
+    while at + 8 <= bytes.len() {
+        let content_words = i32_be(bytes, at + 4)
+        let record_at = at + 8
+        let shape_type = i32_le(bytes, record_at)
+        if shape_type == 5 && record_at + 44 <= bytes.len() {
+            let num_parts = i32_le(bytes, record_at + 36)
+            let num_points = i32_le(bytes, record_at + 40)
+            let parts_at = record_at + 44
+            let points_at = parts_at + num_parts * 4
+            for part in 0..num_parts {
+                let start = i32_le(bytes, parts_at + part * 4)
+                let end = if part + 1 < num_parts {
+                    i32_le(bytes, parts_at + (part + 1) * 4)
+                } else {
+                    num_points
+                }
+                let ring: Vec<geom.Point> = Vec.with_capacity(end - start)
+                for p in start..end {
+                    let px = points_at + p * 16
+                    ring.push(geom.Point {
+                        x: f64_le(bytes, px)
+                        y: f64_le(bytes, px + 8)
+                    })
+                }
+                rings.push(ring)
+            }
+        }
+        at = record_at + content_words * 2
+    }
+    rings
+}
+
+priv fn push_i32_be(mut out: Vec<u8>, v: u64) {
+    for i in 0..4 { out.push(((v >> (8 * (3 - i))) % 256).to_u8()) }
+}
+
+priv fn push_i32_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..4 { out.push(((v >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    let bits = v.to_bits()
+    for i in 0..8 { out.push(((bits >> (8 * i)) % 256).to_u8()) }
+}
+
+/// Write polygon rings as .shp bytes (shape type 5, one record/ring).
+pub fn write_polygons(rings: [Vec<geom.Point>]) -> Vec<u8> {
+    // Compute bounds and total size.
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let first = true
+    let total_points: u64 = 0
+    for r in 0..rings.len() {
+        total_points += rings[r].len()
+        for i in 0..rings[r].len() {
+            let p = rings[r][i]
+            if first {
+                min_x = p.x
+                max_x = p.x
+                min_y = p.y
+                max_y = p.y
+                first = false
+            }
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+        }
+    }
+    let record_bytes: u64 = 0
+    for r in 0..rings.len() {
+        record_bytes += 8 + 44 + 4 + rings[r].len() * 16
+    }
+    let out: Vec<u8> = Vec.with_capacity(100 + record_bytes)
+    push_i32_be(mut out, 9994)
+    for _i in 0..5 { push_i32_be(mut out, 0) }
+    push_i32_be(mut out, (100 + record_bytes) / 2)
+    push_i32_le(mut out, 1000)
+    push_i32_le(mut out, 5)
+    push_f64_le(mut out, min_x)
+    push_f64_le(mut out, min_y)
+    push_f64_le(mut out, max_x)
+    push_f64_le(mut out, max_y)
+    for _i in 0..4 { push_f64_le(mut out, 0.0) }
+    for r in 0..rings.len() {
+        let ring = rings[r]
+        let content = 44 + 4 + ring.len() * 16
+        push_i32_be(mut out, r + 1)
+        push_i32_be(mut out, content / 2)
+        push_i32_le(mut out, 5)
+        let bb = geom.bbox(ring.view_of())
+        let bounds = bb ?? geom.BBox { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+        push_f64_le(mut out, bounds.min_x)
+        push_f64_le(mut out, bounds.min_y)
+        push_f64_le(mut out, bounds.max_x)
+        push_f64_le(mut out, bounds.max_y)
+        push_i32_le(mut out, 1)
+        push_i32_le(mut out, ring.len())
+        push_i32_le(mut out, 0)
+        for i in 0..ring.len() {
+            push_f64_le(mut out, ring[i].x)
+            push_f64_le(mut out, ring[i].y)
+        }
+    }
+    out
+}
+
+test "shapefile roundtrip" {
+    let ring: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 10.0 }, geom.Point { x: 0.0, y: 0.0 },
+    ]
+    let rings: Vec<Vec<geom.Point>> = [ring]
+    let bytes = write_polygons(rings.view_of())
+    let back = parse_polygons(bytes.view_of())
+    assert back.len() == 1
+    assert back[0].len() == 4
+    assert back[0][1].x == 10.0
+}

@@ -1,0 +1,912 @@
+namespace geopackage
+
+// GeoPackage reader/writer with a direct SQLite file-format parser.
+// No SQLite, GDAL or GEOS dependency: database header, table b-tree
+// leaf/interior pages, overflow pages and record serial types are
+// decoded here; geometry blobs are GP header + WKB via pkg/wkb.
+//
+// Reader scope: gpkg_contents + gpkg_geometry_columns discovery and
+// feature tables (Point/LineString/Polygon through pkg/wkb).
+// Writer scope: one polygon layer (fid, geom, name TEXT, value REAL)
+// in a minimal valid SQLite/GeoPackage file, single leaf page per
+// table. Unsupported shapes fail with typed errors.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotSqlite
+    Truncated
+    UnsupportedPage
+    UnsupportedEncoding
+    BadRecord
+    BadGeometryBlob
+    MissingTable
+    TooLarge
+}
+
+@derive(Copy, Eq, Show)
+pub enum ValueKind {
+    Null
+    Int
+    Real
+    Text
+    Blob
+}
+
+pub struct Value {
+    pub kind: ValueKind
+    pub int_value: i64
+    pub real_value: f64
+    pub text_value: str
+    pub blob_value: Vec<u8>
+}
+
+pub fn null_value() -> Value {
+    Value { kind: .Null, int_value: 0, real_value: 0.0, text_value: "", blob_value: [] }
+}
+
+pub fn int_value(v: i64) -> Value {
+    Value { kind: .Int, int_value: v, real_value: v.to_f64(), text_value: "", blob_value: [] }
+}
+
+pub fn real_value(v: f64) -> Value {
+    Value { kind: .Real, int_value: 0, real_value: v, text_value: "", blob_value: [] }
+}
+
+pub fn text_value(v: str) -> Value {
+    Value { kind: .Text, int_value: 0, real_value: 0.0, text_value: v.clone(), blob_value: [] }
+}
+
+pub fn blob_value(move v: Vec<u8>) -> Value {
+    Value { kind: .Blob, int_value: 0, real_value: 0.0, text_value: "", blob_value: v }
+}
+
+pub struct Feature {
+    pub fid: i64
+    pub geometry: Option<wkb.Geometry>
+    pub srs_id: i64
+    pub values: Vec<Value>
+}
+
+pub struct Layer {
+    pub name: str
+    pub geometry_column: str
+    pub geometry_type: str
+    pub srs_id: i64
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub columns: Vec<str>
+    pub features: Vec<Feature>
+}
+
+pub struct Database {
+    pub layers: Vec<Layer>
+}
+
+// --- SQLite primitives ---
+
+struct Db {
+    bytes: Vec<u8>
+    page_size: u64
+    usable: u64
+}
+
+struct Row {
+    rowid: i64
+    values: Vec<Value>
+}
+
+priv fn u16_be(bytes: [u8], at: u64) -> u64 {
+    if at + 2 > bytes.len() { return 0 }
+    bytes[at].to_u64() * 256 + bytes[at + 1].to_u64()
+}
+
+priv fn u32_be(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..4 {
+        v = v * 256
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() }
+    }
+    v
+}
+
+// SQLite varint: 7 bits/byte big-endian, 9th byte contributes 8 bits.
+priv fn varint(bytes: [u8], at: u64) -> Result<(u64, u64), Error> {
+    let v: u64 = 0
+    for i in 0..9 {
+        if at + i >= bytes.len() { return .Err(.Truncated) }
+        let b = bytes[at + i].to_u64()
+        if i == 8 {
+            return .Ok((v * 256 + b, at + 9))
+        }
+        v = v * 128 + b % 128
+        if b < 128 { return .Ok((v, at + i + 1)) }
+    }
+    .Err(.BadRecord)
+}
+
+priv fn signed(bytes: [u8], at: u64, size: u64) -> i64 {
+    let v: u64 = 0
+    for i in 0..size {
+        v = v * 256
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() }
+    }
+    if size == 0 { return 0 }
+    let sign = 1u64 << (size * 8 - 1)
+    if v >= sign {
+        v.to_i64() - (1u64 << (size * 8)).to_i64()
+    } else {
+        v.to_i64()
+    }
+}
+
+priv fn serial_size(serial: u64) -> u64 {
+    if serial == 0 || serial == 8 || serial == 9 || serial == 12 || serial == 13 {
+        0
+    } else if serial == 1 {
+        1
+    } else if serial == 2 {
+        2
+    } else if serial == 3 {
+        3
+    } else if serial == 4 {
+        4
+    } else if serial == 5 {
+        6
+    } else if serial == 6 || serial == 7 {
+        8
+    } else if serial >= 12 {
+        (serial - 12) / 2
+    } else {
+        0
+    }
+}
+
+priv fn parse_record(payload: [u8]) -> Result<Vec<Value>, Error> {
+    let (header_len, mut_at) = varint(payload, 0)?
+    let at = mut_at
+    if header_len > payload.len() || header_len < at { return .Err(.BadRecord) }
+    let serials: Vec<u64> = Vec.with_capacity(16)
+    while at < header_len {
+        let (serial, next) = varint(payload, at)?
+        if serial == 10 || serial == 11 { return .Err(.BadRecord) }
+        serials.push(serial)
+        at = next
+    }
+    let body = header_len
+    let values: Vec<Value> = Vec.with_capacity(serials.len())
+    for i in 0..serials.len() {
+        let serial = serials[i]
+        let size = serial_size(serial)
+        if body + size > payload.len() { return .Err(.Truncated) }
+        if serial == 0 {
+            values.push(null_value())
+        } else if serial == 8 {
+            values.push(int_value(0))
+        } else if serial == 9 {
+            values.push(int_value(1))
+        } else if serial >= 1 && serial <= 6 {
+            values.push(int_value(signed(payload, body, size)))
+        } else if serial == 7 {
+            let bits: u64 = 0
+            for b in 0..8 { bits = bits * 256 + payload[body + b].to_u64() }
+            values.push(real_value(std.f64.from_bits(bits)))
+        } else if serial % 2 == 0 {
+            let blob: Vec<u8> = Vec.with_capacity(size)
+            for b in 0..size { blob.push(payload[body + b]) }
+            values.push(blob_value(blob))
+        } else {
+            let slice: Vec<u8> = Vec.with_capacity(size)
+            for b in 0..size { slice.push(payload[body + b]) }
+            values.push(text_value(str.from_utf8(slice) ?? ""))
+        }
+        body += size
+    }
+    .Ok(values)
+}
+
+priv fn page_offset(db: Db, page: u64) -> Result<u64, Error> {
+    if page < 1 { return .Err(.BadRecord) }
+    let at = (page - 1) * db.page_size
+    if at + db.page_size > db.bytes.len() { return .Err(.Truncated) }
+    .Ok(at)
+}
+
+// Full cell payload, following overflow pages when present.
+priv fn cell_payload(db: Db, at: u64, payload_len: u64) -> Result<Vec<u8>, Error> {
+    let usable = db.usable
+    let max_local = usable - 35
+    let local = if payload_len <= max_local {
+        payload_len
+    } else {
+        let min_local = ((usable - 12) * 32 / 255) - 23
+        let candidate = min_local + (payload_len - min_local) % (usable - 4)
+        if candidate <= max_local { candidate } else { min_local }
+    }
+    if at + local > db.bytes.len() { return .Err(.Truncated) }
+    let out: Vec<u8> = Vec.with_capacity(payload_len)
+    for i in 0..local { out.push(db.bytes[at + i]) }
+    if payload_len > local {
+        let overflow = u32_be(db.bytes.view_of(), at + local)
+        while out.len() < payload_len {
+            if overflow == 0 { return .Err(.Truncated) }
+            let page_at = page_offset(db, overflow)?
+            let next = u32_be(db.bytes.view_of(), page_at)
+            let take = if payload_len - out.len() < usable - 4 {
+                payload_len - out.len()
+            } else {
+                usable - 4
+            }
+            for i in 0..take { out.push(db.bytes[page_at + 4 + i]) }
+            overflow = next
+        }
+    }
+    .Ok(out)
+}
+
+priv fn read_table(db: Db, page: u64, depth: u64) -> Result<Vec<Row>, Error> {
+    if depth > 64 { return .Err(.BadRecord) }
+    let page_at = page_offset(db, page)?
+    let header_at = if page == 1 { page_at + 100 } else { page_at }
+    if header_at + 8 > db.bytes.len() { return .Err(.Truncated) }
+    let page_type = db.bytes[header_at]
+    let ncell = u16_be(db.bytes.view_of(), header_at + 3)
+    let rows: Vec<Row> = Vec.with_capacity(ncell)
+    if page_type == 13 {
+        let ptrs_at = header_at + 8
+        for i in 0..ncell {
+            let cell_rel = u16_be(db.bytes.view_of(), ptrs_at + i * 2)
+            let cell_at = page_at + cell_rel
+            let (payload_len, after_len) = varint(db.bytes.view_of(), cell_at)?
+            let (rowid_bits, after_rowid) = varint(db.bytes.view_of(), after_len)?
+            let payload = cell_payload(db, after_rowid, payload_len)?
+            let values = parse_record(payload.view_of())?
+            rows.push(Row { rowid: rowid_bits.to_i64(), values })
+        }
+        return .Ok(rows)
+    }
+    if page_type == 5 {
+        let ptrs_at = header_at + 12
+        for i in 0..ncell {
+            let cell_rel = u16_be(db.bytes.view_of(), ptrs_at + i * 2)
+            let cell_at = page_at + cell_rel
+            let child = u32_be(db.bytes.view_of(), cell_at)
+            let child_rows = read_table(db, child, depth + 1)?
+            for r in 0..child_rows.len() { rows.push(child_rows[r].clone()) }
+        }
+        let rightmost = u32_be(db.bytes.view_of(), header_at + 8)
+        let right_rows = read_table(db, rightmost, depth + 1)?
+        for r in 0..right_rows.len() { rows.push(right_rows[r].clone()) }
+        return .Ok(rows)
+    }
+    .Err(.UnsupportedPage)
+}
+
+priv fn open_db(move bytes: Vec<u8>) -> Result<Db, Error> {
+    if bytes.len() < 100 { return .Err(.Truncated) }
+    let magic = "SQLite format 3"
+    for i in 0..15 {
+        if bytes[i] != std.bytes.of_str(magic)[i] { return .Err(.NotSqlite) }
+    }
+    if bytes[15] != 0 { return .Err(.NotSqlite) }
+    let raw_page_size = u16_be(bytes.view_of(), 16)
+    let page_size = if raw_page_size == 1 { 65536 } else { raw_page_size }
+    if page_size < 512 || page_size > 65536 { return .Err(.BadRecord) }
+    let reserved = bytes[20].to_u64()
+    if reserved >= page_size { return .Err(.BadRecord) }
+    let encoding = u32_be(bytes.view_of(), 56)
+    if encoding != 1 { return .Err(.UnsupportedEncoding) }
+    .Ok(Db { bytes, page_size, usable: page_size - reserved })
+}
+
+// --- schema helpers ---
+
+priv fn value_text(v: Value) -> str {
+    if v.kind is .Text { v.text_value.clone() } else { "" }
+}
+
+priv fn value_int(v: Value) -> i64 {
+    if v.kind is .Int { v.int_value } else { 0 }
+}
+
+priv fn value_real(v: Value) -> f64 {
+    if v.kind is .Real || v.kind is .Int { v.real_value } else { 0.0 }
+}
+
+priv fn trim(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let start: u64 = 0
+    let end = bytes.len()
+    while start < end && (bytes[start] == 32 || bytes[start] == 9
+        || bytes[start] == 10 || bytes[start] == 13) {
+        start += 1
+    }
+    while end > start && (bytes[end - 1] == 32 || bytes[end - 1] == 9
+        || bytes[end - 1] == 10 || bytes[end - 1] == 13) {
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn upper(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push(if b >= 97 && b <= 122 { b - 32 } else { b })
+    }
+    str.from_utf8(out) ?? ""
+}
+
+// Column names from a CREATE TABLE statement, in declaration order.
+priv fn parse_columns(sql: str) -> Vec<str> {
+    let columns: Vec<str> = Vec.with_capacity(16)
+    let bytes = std.bytes.of_str(sql)
+    let open: u64 = 0
+    while open < bytes.len() && bytes[open] != 40 { open += 1 }
+    if open >= bytes.len() { return columns }
+    let depth: i64 = 0
+    let part_start = open + 1
+    let in_quote: u8 = 0
+    let i = open
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_quote != 0 {
+            if b == in_quote { in_quote = 0 }
+        } else if b == 34 || b == 39 || b == 96 {
+            in_quote = b
+        } else if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+            if depth == 0 {
+                add_column(mut columns, sql[part_start..i])
+                break
+            }
+        } else if b == 44 && depth == 1 {
+            add_column(mut columns, sql[part_start..i])
+            part_start = i + 1
+        }
+        i += 1
+    }
+    columns
+}
+
+priv fn add_column(mut columns: Vec<str>, part: str) {
+    let text = trim(part)
+    if text.len() == 0 { return }
+    let bytes = std.bytes.of_str(text)
+    let name: str = ""
+    if bytes[0] == 34 || bytes[0] == 96 || bytes[0] == 91 {
+        let close = if bytes[0] == 91 { 93 } else { bytes[0] }
+        let j: u64 = 1
+        while j < bytes.len() && bytes[j] != close { j += 1 }
+        name = text[1..j].clone()
+    } else {
+        let j: u64 = 0
+        while j < bytes.len() && bytes[j] != 32 && bytes[j] != 9 && bytes[j] != 40 {
+            j += 1
+        }
+        name = text[0..j].clone()
+    }
+    let keyword = upper(name)
+    if keyword == "PRIMARY" || keyword == "FOREIGN" || keyword == "UNIQUE"
+        || keyword == "CHECK" || keyword == "CONSTRAINT" {
+        return
+    }
+    columns.push(name)
+}
+
+// --- GeoPackage geometry blob ---
+
+/// Decode a GP blob: magic, version, flags, srs_id, optional
+/// envelope, then WKB. Returns geometry (None when empty) and srs.
+pub fn decode_geometry_blob(blob: [u8]) -> Result<(Option<wkb.Geometry>, i64), Error> {
+    if blob.len() < 8 { return .Err(.BadGeometryBlob) }
+    if blob[0] != 71 || blob[1] != 80 || blob[2] != 0 {
+        return .Err(.BadGeometryBlob)
+    }
+    let flags = blob[3].to_u64()
+    let header_le = flags % 2 == 1
+    let envelope_indicator = (flags / 2) % 8
+    let empty = (flags / 16) % 2 == 1
+    let envelope_doubles = if envelope_indicator == 0 {
+        0
+    } else if envelope_indicator == 1 {
+        4
+    } else if envelope_indicator == 2 || envelope_indicator == 3 {
+        6
+    } else if envelope_indicator == 4 {
+        8
+    } else {
+        return .Err(.BadGeometryBlob)
+    }
+    let srs_bits: u64 = 0
+    for i in 0..4 {
+        let shift = if header_le { 8 * i } else { 8 * (3 - i) }
+        srs_bits += blob[4 + i].to_u64() << shift
+    }
+    let srs_id = if srs_bits >= 2147483648 {
+        srs_bits.to_i64() - 4294967296
+    } else {
+        srs_bits.to_i64()
+    }
+    let wkb_at = 8 + envelope_doubles * 8
+    if wkb_at > blob.len() { return .Err(.BadGeometryBlob) }
+    if empty { return .Ok((.None, srs_id)) }
+    let wkb_bytes: Vec<u8> = Vec.with_capacity(blob.len() - wkb_at)
+    for i in wkb_at..blob.len() { wkb_bytes.push(blob[i]) }
+    let decoded = wkb.decode(wkb_bytes.view_of())
+    if decoded is .Ok(g) {
+        return .Ok((.Some(g), srs_id))
+    }
+    .Err(.BadGeometryBlob)
+}
+
+pub fn encode_geometry_blob(g: wkb.Geometry, srs_id: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64)
+    out.push(71)
+    out.push(80)
+    out.push(0)
+    // Little-endian header, XY envelope (indicator 1), not empty.
+    out.push(3)
+    let srs_bits = if srs_id < 0 { (srs_id + 4294967296).to_u64() } else { srs_id.to_u64() }
+    for i in 0..4 { out.push(((srs_bits >> (8 * i)) % 256).to_u8()) }
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let first = true
+    for r in 0..g.rings.len() {
+        for i in 0..g.rings[r].len() {
+            let p = g.rings[r][i]
+            if first {
+                min_x = p.x
+                max_x = p.x
+                min_y = p.y
+                max_y = p.y
+                first = false
+            }
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+        }
+    }
+    let envelope: Vec<f64> = [min_x, max_x, min_y, max_y]
+    for i in 0..4 {
+        let bits = envelope[i].to_bits()
+        for b in 0..8 { out.push(((bits >> (8 * b)) % 256).to_u8()) }
+    }
+    let payload = wkb.encode(g, true)
+    for i in 0..payload.len() { out.push(payload[i]) }
+    out
+}
+
+// --- reader ---
+
+struct TableInfo {
+    name: str
+    root_page: u64
+    columns: Vec<str>
+}
+
+pub fn read(move bytes: Vec<u8>) -> Result<Database, Error> {
+    let db = open_db(move bytes)?
+    let master = read_table(db, 1, 0)?
+    let tables: Vec<TableInfo> = Vec.with_capacity(16)
+    for i in 0..master.len() {
+        let row = master[i].clone()
+        if row.values.len() >= 5 && value_text(row.values[0].clone()) == "table" {
+            tables.push(TableInfo {
+                name: value_text(row.values[1].clone())
+                root_page: value_int(row.values[3].clone()).to_u64()
+                columns: parse_columns(value_text(row.values[4].clone()))
+            })
+        }
+    }
+    let contents = find_table(tables.view_of(), "gpkg_contents")
+    let geom_cols = find_table(tables.view_of(), "gpkg_geometry_columns")
+    if contents is .None || geom_cols is .None { return .Err(.MissingTable) }
+    let content_rows = read_table(db, (contents ?? dummy_table()).root_page, 0)?
+    let geom_rows = read_table(db, (geom_cols ?? dummy_table()).root_page, 0)?
+
+    let layers: Vec<Layer> = Vec.with_capacity(4)
+    for i in 0..content_rows.len() {
+        let row = content_rows[i].clone()
+        if row.values.len() < 10 { continue }
+        if value_text(row.values[1].clone()) != "features" { continue }
+        let table_name = value_text(row.values[0].clone())
+        let geom_column: str = "geom"
+        let geom_type: str = "GEOMETRY"
+        let geom_srs: i64 = value_int(row.values[9].clone())
+        for j in 0..geom_rows.len() {
+            let grow = geom_rows[j].clone()
+            if grow.values.len() >= 4
+                && value_text(grow.values[0].clone()) == table_name {
+                geom_column = value_text(grow.values[1].clone())
+                geom_type = value_text(grow.values[2].clone())
+                geom_srs = value_int(grow.values[3].clone())
+            }
+        }
+        let table = find_table(tables.view_of(), table_name)
+        if table is .None { continue }
+        let info = table ?? dummy_table()
+        let geom_index: i64 = -1
+        for c in 0..info.columns.len() {
+            if info.columns[c] == geom_column { geom_index = c.to_i64() }
+        }
+        let feature_rows = read_table(db, info.root_page, 0)?
+        let features: Vec<Feature> = Vec.with_capacity(feature_rows.len())
+        for r in 0..feature_rows.len() {
+            let frow = feature_rows[r].clone()
+            let geometry: Option<wkb.Geometry> = .None
+            let feature_srs = geom_srs
+            if geom_index >= 0 && geom_index.to_u64() < frow.values.len() {
+                let cell = frow.values[geom_index.to_u64()].clone()
+                if cell.kind is .Blob {
+                    let (decoded, blob_srs) =
+                        decode_geometry_blob(cell.blob_value.view_of())?
+                    geometry = decoded
+                    feature_srs = blob_srs
+                }
+            }
+            features.push(Feature {
+                fid: frow.rowid
+                geometry
+                srs_id: feature_srs
+                values: frow.values
+            })
+        }
+        layers.push(Layer {
+            name: table_name
+            geometry_column: geom_column
+            geometry_type: geom_type
+            srs_id: geom_srs
+            min_x: value_real(row.values[5].clone())
+            min_y: value_real(row.values[6].clone())
+            max_x: value_real(row.values[7].clone())
+            max_y: value_real(row.values[8].clone())
+            columns: info.columns
+            features
+        })
+    }
+    .Ok(Database { layers })
+}
+
+priv fn dummy_table() -> TableInfo {
+    TableInfo { name: "", root_page: 0, columns: [] }
+}
+
+priv fn find_table(tables: [TableInfo], name: str) -> Option<TableInfo> {
+    for i in 0..tables.len() {
+        if tables[i].name == name { return .Some(tables[i].clone()) }
+    }
+    .None
+}
+
+// --- writer ---
+
+priv fn push_varint(mut out: Vec<u8>, value: u64) {
+    if value < 128 {
+        out.push(value.to_u8())
+        return
+    }
+    let groups: Vec<u64> = Vec.with_capacity(9)
+    let v = value
+    while v > 0 {
+        groups.push(v % 128)
+        v = v / 128
+    }
+    let i = groups.len()
+    while i > 0 {
+        i -= 1
+        out.push((groups[i] + if i > 0 { 128 } else { 0 }).to_u8())
+    }
+}
+
+priv fn int_serial(v: i64) -> (u64, u64) {
+    if v == 0 { return (8, 0) }
+    if v == 1 { return (9, 0) }
+    if v >= -128 && v <= 127 { return (1, 1) }
+    if v >= -32768 && v <= 32767 { return (2, 2) }
+    if v >= -8388608 && v <= 8388607 { return (3, 3) }
+    if v >= -2147483648 && v <= 2147483647 { return (4, 4) }
+    (6, 8)
+}
+
+priv fn encode_record(values: [Value]) -> Vec<u8> {
+    let serials: Vec<u8> = Vec.with_capacity(32)
+    let body: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..values.len() {
+        let v = values[i].clone()
+        if v.kind is .Null {
+            push_varint(mut serials, 0)
+        } else if v.kind is .Int {
+            let (serial, size) = int_serial(v.int_value)
+            push_varint(mut serials, serial)
+            let bits = if v.int_value < 0 {
+                (v.int_value + (1i64 << (size * 8).to_i64())).to_u64()
+            } else {
+                v.int_value.to_u64()
+            }
+            let b = size
+            while b > 0 {
+                b -= 1
+                body.push(((bits >> (8 * b)) % 256).to_u8())
+            }
+        } else if v.kind is .Real {
+            push_varint(mut serials, 7)
+            let bits = v.real_value.to_bits()
+            let b: u64 = 8
+            while b > 0 {
+                b -= 1
+                body.push(((bits >> (8 * b)) % 256).to_u8())
+            }
+        } else if v.kind is .Text {
+            let text_bytes = std.bytes.of_str(v.text_value)
+            push_varint(mut serials, 13 + text_bytes.len() * 2)
+            for b in 0..text_bytes.len() { body.push(text_bytes[b]) }
+        } else {
+            push_varint(mut serials, 12 + v.blob_value.len() * 2)
+            for b in 0..v.blob_value.len() { body.push(v.blob_value[b]) }
+        }
+    }
+    // Header length includes its own varint; iterate to fixed point.
+    let header_len = serials.len() + 1
+    let probe: Vec<u8> = Vec.with_capacity(4)
+    push_varint(mut probe, header_len)
+    if probe.len() > 1 { header_len = serials.len() + probe.len() }
+    let out: Vec<u8> = Vec.with_capacity(header_len + body.len())
+    push_varint(mut out, header_len)
+    for i in 0..serials.len() { out.push(serials[i]) }
+    for i in 0..body.len() { out.push(body[i]) }
+    out
+}
+
+priv fn encode_cell(rowid: i64, values: [Value]) -> Vec<u8> {
+    let payload = encode_record(values)
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 10)
+    push_varint(mut out, payload.len())
+    push_varint(mut out, rowid.to_u64())
+    for i in 0..payload.len() { out.push(payload[i]) }
+    out
+}
+
+// One table leaf page; header_offset is 100 on page 1, else 0.
+priv fn leaf_page(
+    page_size: u64, header_offset: u64, cells: [Vec<u8>],
+) -> Result<Vec<u8>, Error> {
+    let page: Vec<u8> = Vec.with_capacity(page_size)
+    for _i in 0..page_size { page.push(0) }
+    let content_start = page_size
+    let offsets: Vec<u64> = Vec.with_capacity(cells.len())
+    for i in 0..cells.len() {
+        let cell = cells[i].clone()
+        if cell.len() > content_start { return .Err(.TooLarge) }
+        content_start -= cell.len()
+        if content_start < header_offset + 8 + cells.len() * 2 {
+            return .Err(.TooLarge)
+        }
+        for b in 0..cell.len() { page[content_start + b] = cell[b] }
+        offsets.push(content_start)
+    }
+    page[header_offset] = 13
+    page[header_offset + 3] = (cells.len() / 256).to_u8()
+    page[header_offset + 4] = (cells.len() % 256).to_u8()
+    let start_field = if cells.len() == 0 { 0 } else { content_start }
+    page[header_offset + 5] = (start_field / 256).to_u8()
+    page[header_offset + 6] = (start_field % 256).to_u8()
+    for i in 0..offsets.len() {
+        page[header_offset + 8 + i * 2] = (offsets[i] / 256).to_u8()
+        page[header_offset + 9 + i * 2] = (offsets[i] % 256).to_u8()
+    }
+    .Ok(page)
+}
+
+priv fn put_u16_be(mut page: Vec<u8>, at: u64, v: u64) {
+    page[at] = (v / 256).to_u8()
+    page[at + 1] = (v % 256).to_u8()
+}
+
+priv fn put_u32_be(mut page: Vec<u8>, at: u64, v: u64) {
+    for i in 0..4 { page[at + i] = ((v >> (8 * (3 - i))) % 256).to_u8() }
+}
+
+priv fn quoted_name(name: str) -> str {
+    let out = "\""
+    let bytes = std.bytes.of_str(name)
+    for i in 0..bytes.len() {
+        if bytes[i] == 34 { out.push("\"\"") } else { out.push(name[i..i + 1]) }
+    }
+    out.push("\"")
+    out
+}
+
+/// Write one polygon layer as a minimal valid GeoPackage.
+/// Columns: fid, geom, name TEXT, value REAL.
+pub fn write_polygon_layer(
+    layer_name: str, srs_id: i64,
+    rings: [Vec<geom.Point>], names: [str], values: [f64],
+) -> Result<Vec<u8>, Error> {
+    let page_size: u64 = 4096
+    let qname = quoted_name(layer_name)
+
+    // Layer bounds.
+    let min_x: f64 = 0.0
+    let min_y: f64 = 0.0
+    let max_x: f64 = 0.0
+    let max_y: f64 = 0.0
+    let first = true
+    for r in 0..rings.len() {
+        for i in 0..rings[r].len() {
+            let p = rings[r][i]
+            if first {
+                min_x = p.x
+                max_x = p.x
+                min_y = p.y
+                max_y = p.y
+                first = false
+            }
+            if p.x < min_x { min_x = p.x }
+            if p.x > max_x { max_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.y > max_y { max_y = p.y }
+        }
+    }
+
+    let srs_sql = "CREATE TABLE gpkg_spatial_ref_sys (srs_name TEXT NOT NULL,srs_id INTEGER NOT NULL,organization TEXT NOT NULL,organization_coordsys_id INTEGER NOT NULL,definition TEXT NOT NULL,description TEXT)"
+    let contents_sql = "CREATE TABLE gpkg_contents (table_name TEXT NOT NULL,data_type TEXT NOT NULL,identifier TEXT,description TEXT DEFAULT '',last_change DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),min_x DOUBLE,min_y DOUBLE,max_x DOUBLE,max_y DOUBLE,srs_id INTEGER)"
+    let geom_cols_sql = "CREATE TABLE gpkg_geometry_columns (table_name TEXT NOT NULL,column_name TEXT NOT NULL,geometry_type_name TEXT NOT NULL,srs_id INTEGER NOT NULL,z TINYINT NOT NULL,m TINYINT NOT NULL)"
+    let layer_sql = "CREATE TABLE ${qname} (\"fid\" INTEGER PRIMARY KEY NOT NULL,\"geom\" POLYGON,\"name\" TEXT,\"value\" REAL)"
+
+    let master_cells: Vec<Vec<u8>> = [
+        encode_cell(1, [text_value("table"), text_value("gpkg_spatial_ref_sys"), text_value("gpkg_spatial_ref_sys"), int_value(2), text_value(srs_sql)]),
+        encode_cell(2, [text_value("table"), text_value("gpkg_contents"), text_value("gpkg_contents"), int_value(3), text_value(contents_sql)]),
+        encode_cell(3, [text_value("table"), text_value("gpkg_geometry_columns"), text_value("gpkg_geometry_columns"), int_value(4), text_value(geom_cols_sql)]),
+        encode_cell(4, [text_value("table"), text_value(layer_name), text_value(layer_name), int_value(5), text_value(layer_sql)]),
+    ]
+
+    let wgs84_wkt = "GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563,AUTHORITY[\"EPSG\",\"7030\"]],AUTHORITY[\"EPSG\",\"6326\"]],PRIMEM[\"Greenwich\",0,AUTHORITY[\"EPSG\",\"8901\"]],UNIT[\"degree\",0.0174532925199433,AUTHORITY[\"EPSG\",\"9122\"]],AXIS[\"Latitude\",NORTH],AXIS[\"Longitude\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]"
+    let srs_cells: Vec<Vec<u8>> = Vec.with_capacity(4)
+    srs_cells.push(encode_cell(1, [text_value("Undefined Cartesian SRS"), int_value(-1), text_value("NONE"), int_value(-1), text_value("undefined"), text_value("undefined Cartesian coordinate reference system")]))
+    srs_cells.push(encode_cell(2, [text_value("Undefined geographic SRS"), int_value(0), text_value("NONE"), int_value(0), text_value("undefined"), text_value("undefined geographic coordinate reference system")]))
+    srs_cells.push(encode_cell(3, [text_value("WGS 84 geodetic"), int_value(4326), text_value("EPSG"), int_value(4326), text_value(wgs84_wkt), text_value("longitude/latitude coordinates in decimal degrees on the WGS 84 spheroid")]))
+    if srs_id != -1 && srs_id != 0 && srs_id != 4326 {
+        srs_cells.push(encode_cell(4, [text_value("EPSG:${srs_id}"), int_value(srs_id), text_value("EPSG"), int_value(srs_id), text_value("undefined"), text_value("")]))
+    }
+
+    let contents_cells: Vec<Vec<u8>> = [
+        encode_cell(1, [
+            text_value(layer_name), text_value("features"), text_value(layer_name),
+            text_value(""), text_value("2026-01-01T00:00:00.000Z"),
+            real_value(min_x), real_value(min_y),
+            real_value(max_x), real_value(max_y), int_value(srs_id),
+        ]),
+    ]
+    let geom_col_cells: Vec<Vec<u8>> = [
+        encode_cell(1, [
+            text_value(layer_name), text_value("geom"), text_value("POLYGON"),
+            int_value(srs_id), int_value(0), int_value(0),
+        ]),
+    ]
+
+    let feature_cells: Vec<Vec<u8>> = Vec.with_capacity(rings.len())
+    for r in 0..rings.len() {
+        let ring = rings[r].clone()
+        let geometry = wkb.Geometry { kind: .Polygon, srid: 0, rings: [ring] }
+        let blob = encode_geometry_blob(geometry, srs_id)
+        let name = if r < names.len() { names[r].clone() } else { "" }
+        let value = if r < values.len() { values[r] } else { 0.0 }
+        feature_cells.push(encode_cell((r + 1).to_i64(), [
+            null_value(), blob_value(blob), text_value(name), real_value(value),
+        ]))
+    }
+
+    let page1 = leaf_page(page_size, 100, master_cells.view_of())?
+    // SQLite database header (100 bytes) at the start of page 1.
+    let magic = std.bytes.of_str("SQLite format 3")
+    for i in 0..15 { page1[i] = magic[i] }
+    page1[15] = 0
+    put_u16_be(mut page1, 16, page_size)
+    page1[18] = 1
+    page1[19] = 1
+    page1[20] = 0
+    page1[21] = 64
+    page1[22] = 32
+    page1[23] = 32
+    put_u32_be(mut page1, 24, 1)
+    put_u32_be(mut page1, 28, 5)
+    put_u32_be(mut page1, 40, 1)
+    put_u32_be(mut page1, 44, 4)
+    put_u32_be(mut page1, 56, 1)
+    put_u32_be(mut page1, 60, 10300)
+    put_u32_be(mut page1, 68, 1196444487)
+    put_u32_be(mut page1, 92, 1)
+    put_u32_be(mut page1, 96, 3046001)
+
+    let page2 = leaf_page(page_size, 0, srs_cells.view_of())?
+    let page3 = leaf_page(page_size, 0, contents_cells.view_of())?
+    let page4 = leaf_page(page_size, 0, geom_col_cells.view_of())?
+    let page5 = leaf_page(page_size, 0, feature_cells.view_of())?
+
+    let out: Vec<u8> = Vec.with_capacity(page_size * 5)
+    let pages: Vec<Vec<u8>> = [page1, page2, page3, page4, page5]
+    for p in 0..pages.len() {
+        for i in 0..pages[p].len() { out.push(pages[p][i]) }
+    }
+    .Ok(out)
+}
+
+test "write then read polygon layer roundtrip" {
+    let ring: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 10.0 }, geom.Point { x: 0.0, y: 10.0 },
+        geom.Point { x: 0.0, y: 0.0 },
+    ]
+    let ring2: Vec<geom.Point> = [
+        geom.Point { x: 20.0, y: 20.0 }, geom.Point { x: 30.0, y: 20.0 },
+        geom.Point { x: 30.0, y: 35.0 }, geom.Point { x: 20.0, y: 20.0 },
+    ]
+    let rings: Vec<Vec<geom.Point>> = [ring, ring2]
+    let names: Vec<str> = ["alpha", "beta"]
+    let values: Vec<f64> = [1.5, 2.25]
+    let bytes = write_polygon_layer("zones", 32639, rings.view_of(), names.view_of(), values.view_of())
+    assert bytes.is_ok()
+    if bytes is .Ok(data) {
+        assert data.len() == 20480
+        let db = read(move data)
+        assert db.is_ok()
+        if db is .Ok(parsed) {
+            assert parsed.layers.len() == 1
+            let layer = parsed.layers[0].clone()
+            assert layer.name == "zones"
+            assert layer.geometry_type == "POLYGON"
+            assert layer.srs_id == 32639
+            assert layer.max_x == 30.0
+            assert layer.max_y == 35.0
+            assert layer.columns.len() == 4
+            assert layer.columns[1] == "geom"
+            assert layer.features.len() == 2
+            let first = layer.features[0].clone()
+            assert first.fid == 1
+            assert first.srs_id == 32639
+            assert first.values[2].text_value == "alpha"
+            assert first.values[3].real_value == 1.5
+            assert first.geometry.is_some()
+            if first.geometry is .Some(g) {
+                assert g.kind is .Polygon
+                assert g.rings[0].len() == 5
+                assert g.rings[0][2].x == 10.0
+            }
+        }
+    }
+}
+
+test "geometry blob envelope variants and typed errors" {
+    let ring: Vec<geom.Point> = [
+        geom.Point { x: 1.0, y: 2.0 }, geom.Point { x: 3.0, y: 2.0 },
+        geom.Point { x: 3.0, y: 4.0 }, geom.Point { x: 1.0, y: 2.0 },
+    ]
+    let geometry = wkb.Geometry { kind: .Polygon, srid: 0, rings: [ring] }
+    let blob = encode_geometry_blob(geometry, 4326)
+    assert blob[0] == 71 && blob[1] == 80 && blob[3] == 3
+    let decoded = decode_geometry_blob(blob.view_of())
+    assert decoded.is_ok()
+    if decoded is .Ok(pair) {
+        assert pair.1 == 4326
+        assert pair.0.is_some()
+    }
+    let bad: Vec<u8> = [71, 80, 0, 3, 0, 0]
+    assert decode_geometry_blob(bad.view_of()).is_err()
+    let not_sqlite: Vec<u8> = [1, 2, 3, 4]
+    assert read(move not_sqlite).is_err()
+}
+
+test "column parsing skips constraints" {
+    let cols = parse_columns("CREATE TABLE \"zones\" ( \"fid\" INTEGER PRIMARY KEY, \"geom\" POLYGON, \"name\" TEXT, CONSTRAINT pk PRIMARY KEY (fid))")
+    assert cols.len() == 3
+    assert cols[0] == "fid"
+    assert cols[2] == "name"
+}

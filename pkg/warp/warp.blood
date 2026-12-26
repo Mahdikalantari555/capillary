@@ -1,0 +1,79 @@
+namespace warp
+
+// Reprojection warp between UTM zones and geographic grids,
+// nearest-neighbour, validity-aware. Own CRS math via pkg/crs.
+
+/// Warp a UTM grid to another UTM zone at the same resolution.
+/// Output extent is derived from the reprojected corners.
+pub fn utm_to_utm(g: grid.Grid, target_epsg: i32) -> Option<grid.Grid> {
+    let source_zone = (g.epsg - 32600).to_u64()
+    let target_zone = (target_epsg - 32600).to_u64()
+    if source_zone < 1 || source_zone > 60 { return .None }
+    if target_zone < 1 || target_zone > 60 { return .None }
+    let t = g.transform
+    let corners: Vec<crs.XY> = Vec.with_capacity(4)
+    let xs: Vec<f64> = [t.origin_x, t.origin_x + g.width.to_f64() * t.pixel_width]
+    let ys: Vec<f64> = [t.origin_y, t.origin_y + g.height.to_f64() * t.pixel_height]
+    for yi in 0..2 {
+        for xi in 0..2 {
+            let ll = crs.utm_to_lonlat(crs.XY { x: xs[xi], y: ys[yi] }, source_zone, true)
+            corners.push(crs.lonlat_to_utm(ll, target_zone, true))
+        }
+    }
+    let min_x = corners[0].x
+    let max_x = corners[0].x
+    let min_y = corners[0].y
+    let max_y = corners[0].y
+    for i in 1..4 {
+        if corners[i].x < min_x { min_x = corners[i].x }
+        if corners[i].x > max_x { max_x = corners[i].x }
+        if corners[i].y < min_y { min_y = corners[i].y }
+        if corners[i].y > max_y { max_y = corners[i].y }
+    }
+    let res = t.pixel_width
+    let width = ((max_x - min_x) / res).ceil().to_u64()
+    let height = ((max_y - min_y) / res).ceil().to_u64()
+    let values: Vec<f64> = Vec.with_capacity(width * height)
+    let validity: Vec<array.Validity> = Vec.with_capacity(width * height)
+    for row in 0..height {
+        for col in 0..width {
+            let x = min_x + (col.to_f64() + 0.5) * res
+            let y = max_y - (row.to_f64() + 0.5) * res
+            let ll = crs.utm_to_lonlat(crs.XY { x, y }, target_zone, true)
+            let src = crs.lonlat_to_utm(ll, source_zone, true)
+            let scol = ((src.x - t.origin_x) / t.pixel_width).floor()
+            let srow = ((src.y - t.origin_y) / t.pixel_height).floor()
+            if scol >= 0.0 && srow >= 0.0
+                && scol < g.width.to_f64() && srow < g.height.to_f64() {
+                let idx = srow.to_u64() * g.width + scol.to_u64()
+                values.push(g.values[idx])
+                validity.push(g.validity[idx])
+            } else {
+                values.push(0.0)
+                validity.push(.OutOfDomain)
+            }
+        }
+    }
+    .Some(grid.Grid {
+        width, height, epsg: target_epsg
+        transform: grid.Affine {
+            origin_x: min_x, pixel_width: res, row_rotation: 0.0,
+            origin_y: max_y, col_rotation: 0.0, pixel_height: -res,
+        }
+        values, validity
+    })
+}
+
+test "warp to neighbouring zone keeps valid pixels" {
+    let validity: Vec<array.Validity> = [.Valid, .Valid, .Valid, .Valid]
+    let g = grid.Grid {
+        width: 2, height: 2, epsg: 32639,
+        transform: grid.Affine {
+            origin_x: 562780.0, pixel_width: 10.0, row_rotation: 0.0,
+            origin_y: 3612740.0, col_rotation: 0.0, pixel_height: -10.0,
+        },
+        values: [1.0, 2.0, 3.0, 4.0], validity
+    }
+    let out = utm_to_utm(g, 32640)
+    assert out.is_some()
+}

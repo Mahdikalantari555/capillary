@@ -1,0 +1,64 @@
+namespace stac
+
+// STAC item parsing: asset hrefs and collection/datetime extraction
+// from item JSON, enough to drive downloads without a JSON library.
+
+pub struct Asset {
+    pub key: str
+    pub href: str
+}
+
+priv fn find_all(text: str, needle: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(16)
+    let hay = std.bytes.of_str(text)
+    let pat = std.bytes.of_str(needle)
+    if pat.len() == 0 || hay.len() < pat.len() { return out }
+    for i in 0..(hay.len() - pat.len() + 1) {
+        let matched = true
+        for j in 0..pat.len() {
+            if hay[i + j] != pat[j] { matched = false }
+        }
+        if matched { out.push(i) }
+    }
+    out
+}
+
+priv fn quoted_after(text: str, at: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    let i = at
+    while i < bytes.len() && bytes[i] != 34 { i += 1 }
+    if i >= bytes.len() { return "" }
+    let start = i + 1
+    let j = start
+    while j < bytes.len() && bytes[j] != 34 { j += 1 }
+    text[start..j]
+}
+
+/// All asset hrefs in a STAC item, keyed by the preceding asset name
+/// when recoverable, otherwise by index.
+pub fn assets(item_json: str) -> Vec<Asset> {
+    let out: Vec<Asset> = Vec.with_capacity(16)
+    let positions = find_all(item_json, "\"href\"")
+    for i in 0..positions.len() {
+        let href = quoted_after(item_json, positions[i] + 6)
+        if href.len() > 0 {
+            out.push(Asset { key: "asset_${i}", href: href.clone() })
+        }
+    }
+    out
+}
+
+pub fn field(item_json: str, key: str) -> str {
+    let needle = "\"${key}\""
+    let positions = find_all(item_json, needle)
+    if positions.len() == 0 { return "" }
+    quoted_after(item_json, positions[0] + needle.len())
+}
+
+test "stac item parsing" {
+    let item = "{\"id\":\"S2B_1\",\"collection\":\"sentinel-2-l2a\",\"assets\":{\"red\":{\"href\":\"https://example.com/red.tif\"}}}"
+    assert field(item, "collection") == "sentinel-2-l2a"
+    let found = assets(item)
+    assert found.len() == 1
+    assert found[0].href == "https://example.com/red.tif"
+}

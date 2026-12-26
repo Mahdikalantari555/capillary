@@ -1,0 +1,9 @@
+Package {
+    name: "geoparquet"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "geom" }
+        Dep { name: "wkb" }
+    ]
+}

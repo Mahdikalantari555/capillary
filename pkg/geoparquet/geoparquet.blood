@@ -1,0 +1,823 @@
+namespace geoparquet
+
+// GeoParquet / Parquet codec, own implementation, no dependencies.
+//
+// Reading: Thrift-compact footer and page headers, plain encoding,
+// uncompressed pages, data page v1, optional fields via RLE/bit-packed
+// definition levels. Physical types BOOLEAN, INT32, INT64, FLOAT,
+// DOUBLE, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY. Geometry columns are
+// WKB byte arrays decoded through pkg/wkb; the GeoParquet "geo"
+// key-value metadata is surfaced verbatim.
+//
+// Writing: plain-encoded, uncompressed, required fields, one row
+// group, with "geo" metadata — readable by pyarrow/GDAL.
+//
+// Unsupported compression/encodings/page versions fail with typed
+// errors, never with silently wrong values.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotParquet
+    Truncated
+    BadThrift
+    UnsupportedCompression
+    UnsupportedEncoding
+    UnsupportedType
+    UnsupportedPage
+    MissingGeometry
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Bool
+    Int
+    Double
+    Text
+    Binary
+}
+
+pub struct Column {
+    pub name: str
+    pub kind: Kind
+    pub bools: Vec<bool>
+    pub ints: Vec<i64>
+    pub doubles: Vec<f64>
+    pub texts: Vec<str>
+    pub binaries: Vec<Vec<u8>>
+    pub valid: Vec<bool>
+}
+
+pub struct Table {
+    pub columns: Vec<Column>
+    pub num_rows: u64
+    pub geo_metadata: str
+    pub created_by: str
+}
+
+pub fn column(table: Table, name: str) -> Option<Column> {
+    for i in 0..table.columns.len() {
+        if table.columns[i].name == name {
+            return .Some(table.columns[i].clone())
+        }
+    }
+    .None
+}
+
+/// Decode the geometry column (named by GeoParquet metadata when
+/// present, else "geometry") into WKB geometries.
+pub fn geometries(table: Table) -> Result<Vec<wkb.Geometry>, Error> {
+    let name = primary_column(table.geo_metadata)
+    let col = column(table, name)
+    if col is .None { return .Err(.MissingGeometry) }
+    let c = col ?? Column {
+        name: "", kind: .Binary, bools: [], ints: [], doubles: [],
+        texts: [], binaries: [], valid: [],
+    }
+    let out: Vec<wkb.Geometry> = Vec.with_capacity(c.binaries.len())
+    for i in 0..c.binaries.len() {
+        let decoded = wkb.decode(c.binaries[i].view_of())
+        if decoded is .Ok(g) {
+            out.push(g)
+        } else {
+            return .Err(.UnsupportedType)
+        }
+    }
+    .Ok(out)
+}
+
+priv fn primary_column(geo: str) -> str {
+    let needle = "\"primary_column\""
+    let bytes = std.bytes.of_str(geo)
+    let pat = std.bytes.of_str(needle)
+    if bytes.len() < pat.len() { return "geometry" }
+    for i in 0..(bytes.len() - pat.len() + 1) {
+        let matched = true
+        for j in 0..pat.len() {
+            if bytes[i + j] != pat[j] { matched = false }
+        }
+        if matched {
+            let k = i + pat.len()
+            while k < bytes.len() && bytes[k] != 34 { k += 1 }
+            if k >= bytes.len() { return "geometry" }
+            let start = k + 1
+            let e = start
+            while e < bytes.len() && bytes[e] != 34 { e += 1 }
+            return geo[start..e].clone()
+        }
+    }
+    "geometry"
+}
+
+// --- Thrift compact protocol: generic value tree ---
+
+pub enum TVal {
+    Bool(bool)
+    I64(i64)
+    Double(f64)
+    Binary(Vec<u8>)
+    List(Vec<TVal>)
+    Struct(Vec<TField>)
+}
+
+pub struct TField {
+    pub id: i64
+    pub value: TVal
+}
+
+struct Cursor {
+    bytes: Vec<u8>
+    at: u64
+}
+
+priv fn read_byte(mut c: Cursor) -> Result<u64, Error> {
+    if c.at >= c.bytes.len() { return .Err(.Truncated) }
+    let b = c.bytes[c.at].to_u64()
+    c.at += 1
+    .Ok(b)
+}
+
+priv fn read_varint(mut c: Cursor) -> Result<u64, Error> {
+    let result: u64 = 0
+    let shift: u64 = 0
+    while true {
+        let b = read_byte(mut c)?
+        result += (b % 128) << shift
+        if b < 128 { break }
+        shift += 7
+        if shift > 63 { return .Err(.BadThrift) }
+    }
+    .Ok(result)
+}
+
+priv fn zigzag_decode(v: u64) -> i64 {
+    if v % 2 == 0 { (v / 2).to_i64() } else { -((v + 1) / 2).to_i64() }
+}
+
+// Compact types: 0 stop, 1 true, 2 false, 3 byte, 4 i16, 5 i32,
+// 6 i64, 7 double, 8 binary, 9 list, 10 set, 11 map, 12 struct.
+priv fn read_value(mut c: Cursor, ctype: u64) -> Result<TVal, Error> {
+    if ctype == 1 { return .Ok(.Bool(true)) }
+    if ctype == 2 { return .Ok(.Bool(false)) }
+    if ctype == 3 {
+        let b = read_byte(mut c)?
+        return .Ok(.I64(if b >= 128 { b.to_i64() - 256 } else { b.to_i64() }))
+    }
+    if ctype == 4 || ctype == 5 || ctype == 6 {
+        return .Ok(.I64(zigzag_decode(read_varint(mut c)?)))
+    }
+    if ctype == 7 {
+        let bits: u64 = 0
+        for i in 0..8 {
+            bits += read_byte(mut c)? << (8 * i)
+        }
+        return .Ok(.Double(std.f64.from_bits(bits)))
+    }
+    if ctype == 8 {
+        let len = read_varint(mut c)?
+        if c.at + len > c.bytes.len() { return .Err(.Truncated) }
+        let out: Vec<u8> = Vec.with_capacity(len)
+        for i in 0..len { out.push(c.bytes[c.at + i]) }
+        c.at += len
+        return .Ok(.Binary(out))
+    }
+    if ctype == 9 || ctype == 10 {
+        let header = read_byte(mut c)?
+        let size = header / 16
+        let elem_type = header % 16
+        let count = if size == 15 { read_varint(mut c)? } else { size }
+        let items: Vec<TVal> = Vec.with_capacity(count)
+        for _i in 0..count {
+            items.push(read_value(mut c, elem_type)?)
+        }
+        return .Ok(.List(items))
+    }
+    if ctype == 11 {
+        let count = read_varint(mut c)?
+        if count == 0 { return .Ok(.List([])) }
+        let kv = read_byte(mut c)?
+        let items: Vec<TVal> = Vec.with_capacity(count * 2)
+        for _i in 0..count {
+            items.push(read_value(mut c, kv / 16)?)
+            items.push(read_value(mut c, kv % 16)?)
+        }
+        return .Ok(.List(items))
+    }
+    if ctype == 12 {
+        return .Ok(.Struct(read_struct(mut c)?))
+    }
+    .Err(.BadThrift)
+}
+
+priv fn read_struct(mut c: Cursor) -> Result<Vec<TField>, Error> {
+    let fields: Vec<TField> = Vec.with_capacity(16)
+    let last_id: i64 = 0
+    while true {
+        let header = read_byte(mut c)?
+        if header == 0 { break }
+        let delta = header / 16
+        let ctype = header % 16
+        let field_id = if delta == 0 {
+            zigzag_decode(read_varint(mut c)?)
+        } else {
+            last_id + delta.to_i64()
+        }
+        last_id = field_id
+        let value = read_value(mut c, ctype)?
+        fields.push(TField { id: field_id, value })
+    }
+    .Ok(fields)
+}
+
+priv fn field(fields: [TField], id: i64) -> Option<TVal> {
+    for i in 0..fields.len() {
+        if fields[i].id == id { return .Some(fields[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn as_i64(v: Option<TVal>, fallback: i64) -> i64 {
+    if v is .Some(.I64(x)) { x } else { fallback }
+}
+
+priv fn as_text(v: Option<TVal>) -> str {
+    if v is .Some(.Binary(bytes)) {
+        let text = str.from_utf8(bytes) ?? ""
+        return text.clone()
+    }
+    ""
+}
+
+priv fn as_list(v: Option<TVal>) -> Vec<TVal> {
+    if v is .Some(.List(items)) { items.clone() } else { [] }
+}
+
+priv fn as_struct(v: TVal) -> Vec<TField> {
+    if v is .Struct(fields) { fields.clone() } else { [] }
+}
+
+// --- plain decoding ---
+
+priv fn plain_values(
+    bytes: [u8], at: u64, physical: i64, type_length: i64, count: u64,
+) -> Result<(Column, u64), Error> {
+    let col = Column {
+        name: "", kind: .Int, bools: [], ints: [], doubles: [],
+        texts: [], binaries: [], valid: [],
+    }
+    let pos = at
+    if physical == 0 {
+        col.kind = .Bool
+        for i in 0..count {
+            let byte = if pos + i / 8 < bytes.len() { bytes[pos + i / 8].to_u64() } else { 0 }
+            col.bools.push((byte >> (i % 8)) % 2 == 1)
+        }
+        pos += (count + 7) / 8
+    } else if physical == 1 || physical == 2 {
+        col.kind = .Int
+        let size: u64 = if physical == 1 { 4 } else { 8 }
+        if pos + count * size > bytes.len() { return .Err(.Truncated) }
+        for n in 0..count {
+            let bits: u64 = 0
+            for i in 0..size {
+                bits += bytes[pos + n * size + i].to_u64() << (8 * i)
+            }
+            let value = if physical == 1 {
+                if bits >= 2147483648 { bits.to_i64() - 4294967296 } else { bits.to_i64() }
+            } else if bits >= 9223372036854775808 {
+                // two's complement without overflow
+                -((18446744073709551615 - bits + 1).to_i64())
+            } else {
+                bits.to_i64()
+            }
+            col.ints.push(value)
+        }
+        pos += count * size
+    } else if physical == 4 || physical == 5 {
+        col.kind = .Double
+        let size: u64 = if physical == 4 { 4 } else { 8 }
+        if pos + count * size > bytes.len() { return .Err(.Truncated) }
+        for n in 0..count {
+            let bits: u64 = 0
+            for i in 0..size {
+                bits += bytes[pos + n * size + i].to_u64() << (8 * i)
+            }
+            col.doubles.push(
+                if physical == 4 {
+                    std.f32.from_bits(bits.to_u32()).to_f64()
+                } else {
+                    std.f64.from_bits(bits)
+                },
+            )
+        }
+        pos += count * size
+    } else if physical == 6 || physical == 7 {
+        col.kind = .Binary
+        for _n in 0..count {
+            let len = if physical == 6 {
+                if pos + 4 > bytes.len() { return .Err(.Truncated) }
+                let l: u64 = 0
+                for i in 0..4 { l += bytes[pos + i].to_u64() << (8 * i) }
+                pos += 4
+                l
+            } else {
+                type_length.to_u64()
+            }
+            if pos + len > bytes.len() { return .Err(.Truncated) }
+            let item: Vec<u8> = Vec.with_capacity(len)
+            for i in 0..len { item.push(bytes[pos + i]) }
+            pos += len
+            col.binaries.push(item)
+        }
+    } else {
+        return .Err(.UnsupportedType)
+    }
+    .Ok((col, pos))
+}
+
+// RLE/bit-packed hybrid definition levels (data page v1: 4-byte
+// length prefix, then runs). Returns validity per row.
+priv fn definition_levels(
+    bytes: [u8], at: u64, count: u64,
+) -> Result<(Vec<bool>, u64), Error> {
+    if at + 4 > bytes.len() { return .Err(.Truncated) }
+    let len: u64 = 0
+    for i in 0..4 { len += bytes[at + i].to_u64() << (8 * i) }
+    let end = at + 4 + len
+    if end > bytes.len() { return .Err(.Truncated) }
+    let valid: Vec<bool> = Vec.with_capacity(count)
+    let pos = at + 4
+    while valid.len() < count && pos < end {
+        // varint header
+        let header: u64 = 0
+        let shift: u64 = 0
+        while pos < end {
+            let b = bytes[pos].to_u64()
+            pos += 1
+            header += (b % 128) << shift
+            if b < 128 { break }
+            shift += 7
+        }
+        if header % 2 == 0 {
+            // RLE run: header/2 copies of one byte (bit width 1)
+            let runs = header / 2
+            if pos >= end { return .Err(.Truncated) }
+            let value = bytes[pos] % 2 == 1
+            pos += 1
+            for _i in 0..runs {
+                if valid.len() < count { valid.push(value) }
+            }
+        } else {
+            // Bit-packed: header/2 groups of 8 values, 1 byte each
+            let groups = header / 2
+            for g in 0..groups {
+                if pos + g >= end { return .Err(.Truncated) }
+                let byte = bytes[pos + g].to_u64()
+                for bit in 0..8 {
+                    if valid.len() < count {
+                        valid.push((byte >> bit) % 2 == 1)
+                    }
+                }
+            }
+            pos += groups
+        }
+    }
+    if valid.len() < count { return .Err(.Truncated) }
+    .Ok((valid, end))
+}
+
+struct SchemaInfo {
+    name: str
+    physical: i64
+    type_length: i64
+    repetition: i64
+}
+
+pub fn read(bytes: [u8]) -> Result<Table, Error> {
+    if bytes.len() < 12 { return .Err(.Truncated) }
+    if bytes[0] != 80 || bytes[1] != 65 || bytes[2] != 82 || bytes[3] != 49 {
+        return .Err(.NotParquet)
+    }
+    let n = bytes.len()
+    if bytes[n - 4] != 80 || bytes[n - 3] != 65 || bytes[n - 2] != 82 || bytes[n - 1] != 49 {
+        return .Err(.NotParquet)
+    }
+    let footer_len: u64 = 0
+    for i in 0..4 { footer_len += bytes[n - 8 + i].to_u64() << (8 * i) }
+    if footer_len + 8 > n { return .Err(.Truncated) }
+    let owned: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { owned.push(bytes[i]) }
+    let cursor = Cursor { bytes: owned.clone(), at: n - 8 - footer_len }
+    let meta = read_struct(mut cursor)?
+    let num_rows = as_i64(field(meta.view_of(), 3), 0).to_u64()
+    let created_by = as_text(field(meta.view_of(), 6))
+
+    // Schema: first element is the root, leaves follow (flat schema).
+    let schema = as_list(field(meta.view_of(), 2))
+    let leaves: Vec<SchemaInfo> = Vec.with_capacity(schema.len())
+    for i in 1..schema.len() {
+        let el = as_struct(schema[i].clone())
+        let children = as_i64(field(el.view_of(), 5), 0)
+        if children == 0 {
+            leaves.push(SchemaInfo {
+                name: as_text(field(el.view_of(), 4))
+                physical: as_i64(field(el.view_of(), 1), -1)
+                type_length: as_i64(field(el.view_of(), 2), 0)
+                repetition: as_i64(field(el.view_of(), 3), 0)
+            })
+        }
+    }
+
+    let geo_metadata = ""
+    let kv = as_list(field(meta.view_of(), 5))
+    for i in 0..kv.len() {
+        let pair = as_struct(kv[i].clone())
+        if as_text(field(pair.view_of(), 1)) == "geo" {
+            geo_metadata = as_text(field(pair.view_of(), 2))
+        }
+    }
+
+    // First row group only (documented limit); columns in schema order.
+    let groups = as_list(field(meta.view_of(), 4))
+    if groups.len() == 0 { return .Err(.Truncated) }
+    let group = as_struct(groups[0].clone())
+    let chunks = as_list(field(group.view_of(), 1))
+
+    let columns: Vec<Column> = Vec.with_capacity(chunks.len())
+    for ci in 0..chunks.len() {
+        let chunk = as_struct(chunks[ci].clone())
+        let cmd = as_struct(field(chunk.view_of(), 3) ?? .Struct([]))
+        let codec = as_i64(field(cmd.view_of(), 4), 0)
+        if codec != 0 { return .Err(.UnsupportedCompression) }
+        let values_count = as_i64(field(cmd.view_of(), 5), 0).to_u64()
+        let page_offset = as_i64(field(cmd.view_of(), 9), 0).to_u64()
+        let leaf = if ci < leaves.len() {
+            leaves[ci].clone()
+        } else {
+            SchemaInfo { name: "col_${ci}", physical: -1, type_length: 0, repetition: 0 }
+        }
+
+        // Walk data pages until all values are read.
+        let merged = Column {
+            name: leaf.name.clone(), kind: .Int, bools: [], ints: [],
+            doubles: [], texts: [], binaries: [], valid: [],
+        }
+        let at = page_offset
+        let read_so_far: u64 = 0
+        while read_so_far < values_count {
+            let page_cursor = Cursor { bytes: owned.clone(), at }
+            let header = read_struct(mut page_cursor)?
+            let page_type = as_i64(field(header.view_of(), 1), -1)
+            if page_type != 0 { return .Err(.UnsupportedPage) }
+            let compressed_size = as_i64(field(header.view_of(), 3), 0).to_u64()
+            let dph = as_struct(field(header.view_of(), 5) ?? .Struct([]))
+            let page_values = as_i64(field(dph.view_of(), 1), 0).to_u64()
+            let encoding = as_i64(field(dph.view_of(), 2), -1)
+            if encoding != 0 { return .Err(.UnsupportedEncoding) }
+            let data_at = page_cursor.at
+            let valid: Vec<bool> = Vec.with_capacity(page_values)
+            let values_at = data_at
+            if leaf.repetition == 1 {
+                let levels = definition_levels(bytes, data_at, page_values)?
+                valid = levels.0
+                values_at = levels.1
+            } else {
+                for _i in 0..page_values { valid.push(true) }
+            }
+            let present: u64 = 0
+            for i in 0..valid.len() {
+                if valid[i] { present += 1 }
+            }
+            let decoded = plain_values(
+                bytes, values_at, leaf.physical, leaf.type_length, present,
+            )?
+            let part = decoded.0
+            merged.kind = part.kind
+            for i in 0..part.bools.len() { merged.bools.push(part.bools[i]) }
+            for i in 0..part.ints.len() { merged.ints.push(part.ints[i]) }
+            for i in 0..part.doubles.len() { merged.doubles.push(part.doubles[i]) }
+            for i in 0..part.binaries.len() { merged.binaries.push(part.binaries[i].clone()) }
+            for i in 0..valid.len() { merged.valid.push(valid[i]) }
+            read_so_far += page_values
+            at = data_at + compressed_size
+        }
+        // BYTE_ARRAY columns that are valid UTF-8 also surface as text.
+        if merged.kind is .Binary {
+            let all_text = true
+            for i in 0..merged.binaries.len() {
+                let text = str.from_utf8(merged.binaries[i].clone()) ?? "\u{1}"
+                if text == "\u{1}" { all_text = false }
+                merged.texts.push(text.clone())
+            }
+            if all_text && merged.name != primary_column(geo_metadata) {
+                merged.kind = .Text
+            }
+        }
+        columns.push(merged)
+    }
+
+    .Ok(Table { columns, num_rows, geo_metadata, created_by })
+}
+
+// --- Thrift compact writing ---
+
+struct TWriter {
+    out: Vec<u8>
+    last_id: i64
+}
+
+priv fn tw_varint(mut w: TWriter, value_in: u64) {
+    let value = value_in
+    while value >= 128 {
+        w.out.push(((value % 128) + 128).to_u8())
+        value = value / 128
+    }
+    w.out.push(value.to_u8())
+}
+
+priv fn tw_header(mut w: TWriter, field_id: i64, ctype: u64) {
+    let delta = field_id - w.last_id
+    if delta > 0 && delta <= 15 {
+        w.out.push((delta.to_u64() * 16 + ctype).to_u8())
+    } else {
+        w.out.push(ctype.to_u8())
+        let zz = if field_id >= 0 {
+            (field_id * 2).to_u64()
+        } else {
+            ((-field_id) * 2 - 1).to_u64()
+        }
+        tw_varint(mut w, zz)
+    }
+    w.last_id = field_id
+}
+
+priv fn tw_i64(mut w: TWriter, field_id: i64, value: i64) {
+    tw_header(mut w, field_id, 6)
+    let zz = if value >= 0 {
+        (value * 2).to_u64()
+    } else {
+        ((-value) * 2 - 1).to_u64()
+    }
+    tw_varint(mut w, zz)
+}
+
+priv fn tw_i32(mut w: TWriter, field_id: i64, value: i64) {
+    tw_header(mut w, field_id, 5)
+    let zz = if value >= 0 {
+        (value * 2).to_u64()
+    } else {
+        ((-value) * 2 - 1).to_u64()
+    }
+    tw_varint(mut w, zz)
+}
+
+priv fn tw_binary(mut w: TWriter, field_id: i64, bytes: [u8]) {
+    tw_header(mut w, field_id, 8)
+    tw_varint(mut w, bytes.len())
+    for i in 0..bytes.len() { w.out.push(bytes[i]) }
+}
+
+priv fn tw_text(mut w: TWriter, field_id: i64, text: str) {
+    let bytes = std.bytes.of_str(text)
+    tw_binary(mut w, field_id, bytes.view_of())
+}
+
+priv fn tw_list_header(mut w: TWriter, field_id: i64, elem_type: u64, count: u64) {
+    tw_header(mut w, field_id, 9)
+    if count < 15 {
+        w.out.push((count * 16 + elem_type).to_u8())
+    } else {
+        w.out.push((240 + elem_type).to_u8())
+        tw_varint(mut w, count)
+    }
+}
+
+priv fn tw_stop(mut w: TWriter) {
+    w.out.push(0)
+}
+
+// --- plain writing ---
+
+priv fn plain_encode(col: Column) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(256)
+    if col.kind is .Bool {
+        let byte: u64 = 0
+        for i in 0..col.bools.len() {
+            if col.bools[i] { byte += 1u64 << (i % 8) }
+            if i % 8 == 7 {
+                out.push(byte.to_u8())
+                byte = 0
+            }
+        }
+        if col.bools.len() % 8 != 0 { out.push(byte.to_u8()) }
+    } else if col.kind is .Int {
+        for n in 0..col.ints.len() {
+            let bits = col.ints[n].to_u64()
+            for i in 0..8 { out.push(((bits >> (8 * i)) % 256).to_u8()) }
+        }
+    } else if col.kind is .Double {
+        for n in 0..col.doubles.len() {
+            let bits = col.doubles[n].to_bits()
+            for i in 0..8 { out.push(((bits >> (8 * i)) % 256).to_u8()) }
+        }
+    } else if col.kind is .Text {
+        for n in 0..col.texts.len() {
+            let bytes = std.bytes.of_str(col.texts[n])
+            for i in 0..4 { out.push(((bytes.len() >> (8 * i)) % 256).to_u8()) }
+            for i in 0..bytes.len() { out.push(bytes[i]) }
+        }
+    } else {
+        for n in 0..col.binaries.len() {
+            let item = col.binaries[n]
+            for i in 0..4 { out.push(((item.len() >> (8 * i)) % 256).to_u8()) }
+            for i in 0..item.len() { out.push(item[i]) }
+        }
+    }
+    out
+}
+
+priv fn physical_type(kind: Kind) -> i64 {
+    if kind is .Bool { 0 }
+    else if kind is .Int { 2 }
+    else if kind is .Double { 5 }
+    else { 6 }
+}
+
+priv fn column_rows(col: Column) -> u64 {
+    if col.kind is .Bool { col.bools.len() }
+    else if col.kind is .Int { col.ints.len() }
+    else if col.kind is .Double { col.doubles.len() }
+    else if col.kind is .Text { col.texts.len() }
+    else { col.binaries.len() }
+}
+
+/// Write a table as plain-encoded uncompressed GeoParquet.
+/// All fields required; geometry column (if any) is WKB binary and
+/// "geo" metadata from the table is preserved, or synthesised.
+pub fn write(table: Table) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0..4 { out.push([80u8, 65, 82, 49][i]) }
+    let offsets: Vec<u64> = Vec.with_capacity(table.columns.len())
+    let sizes: Vec<u64> = Vec.with_capacity(table.columns.len())
+    for ci in 0..table.columns.len() {
+        let col = table.columns[ci].clone()
+        let data = plain_encode(col)
+        let rows = column_rows(col)
+        // PageHeader {1: type=0, 2: uncompressed, 3: compressed,
+        //             5: DataPageHeader{1: num_values, 2: encoding=0,
+        //                               3: def=2, 4: rep=2}}
+        let w = TWriter { out: Vec.with_capacity(64), last_id: 0 }
+        tw_i32(mut w, 1, 0)
+        tw_i32(mut w, 2, data.len().to_i64())
+        tw_i32(mut w, 3, data.len().to_i64())
+        tw_header(mut w, 5, 12)
+        let saved = w.last_id
+        w.last_id = 0
+        tw_i32(mut w, 1, rows.to_i64())
+        tw_i32(mut w, 2, 0)
+        tw_i32(mut w, 3, 2)
+        tw_i32(mut w, 4, 2)
+        tw_stop(mut w)
+        w.last_id = saved
+        tw_stop(mut w)
+        offsets.push(out.len())
+        sizes.push(w.out.len() + data.len())
+        for i in 0..w.out.len() { out.push(w.out[i]) }
+        for i in 0..data.len() { out.push(data[i]) }
+    }
+
+    let geo = if table.geo_metadata.len() > 0 {
+        table.geo_metadata.clone()
+    } else {
+        "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":[]}}}".clone()
+    }
+    let footer = TWriter { out: Vec.with_capacity(1024), last_id: 0 }
+    tw_i32(mut footer, 1, 2)
+    // schema list: root + leaves
+    tw_list_header(mut footer, 2, 12, table.columns.len() + 1)
+    // root SchemaElement {4: name, 5: num_children}
+    footer.last_id = 0
+    tw_i32(mut footer, 3, 0)
+    tw_text(mut footer, 4, "schema")
+    tw_i32(mut footer, 5, table.columns.len().to_i64())
+    tw_stop(mut footer)
+    for ci in 0..table.columns.len() {
+        let col = table.columns[ci].clone()
+        footer.last_id = 0
+        tw_i32(mut footer, 1, physical_type(col.kind))
+        tw_i32(mut footer, 3, 0)
+        tw_text(mut footer, 4, col.name)
+        tw_stop(mut footer)
+    }
+    footer.last_id = 2
+    tw_i64(mut footer, 3, table.num_rows.to_i64())
+    // row_groups list with one RowGroup
+    tw_list_header(mut footer, 4, 12, 1)
+    footer.last_id = 0
+    tw_list_header(mut footer, 1, 12, table.columns.len())
+    for ci in 0..table.columns.len() {
+        let col = table.columns[ci].clone()
+        // ColumnChunk {3: ColumnMetaData}
+        footer.last_id = 0
+        tw_i64(mut footer, 2, 0)
+        tw_header(mut footer, 3, 12)
+        footer.last_id = 0
+        tw_i32(mut footer, 1, physical_type(col.kind))
+        tw_list_header(mut footer, 2, 5, 1)
+        tw_varint(mut footer, 0)
+        tw_list_header(mut footer, 3, 8, 1)
+        let name_bytes = std.bytes.of_str(col.name)
+        tw_varint(mut footer, name_bytes.len())
+        for i in 0..name_bytes.len() { footer.out.push(name_bytes[i]) }
+        tw_i32(mut footer, 4, 0)
+        tw_i64(mut footer, 5, column_rows(col).to_i64())
+        tw_i64(mut footer, 6, sizes[ci].to_i64())
+        tw_i64(mut footer, 7, sizes[ci].to_i64())
+        tw_i64(mut footer, 9, offsets[ci].to_i64())
+        tw_stop(mut footer)
+        tw_stop(mut footer)
+    }
+    footer.last_id = 1
+    let total_size: u64 = 0
+    for i in 0..sizes.len() { total_size += sizes[i] }
+    tw_i64(mut footer, 2, total_size.to_i64())
+    tw_i64(mut footer, 3, table.num_rows.to_i64())
+    tw_stop(mut footer)
+    footer.last_id = 4
+    // key_value_metadata: geo
+    tw_list_header(mut footer, 5, 12, 1)
+    footer.last_id = 0
+    tw_text(mut footer, 1, "geo")
+    tw_text(mut footer, 2, geo)
+    tw_stop(mut footer)
+    footer.last_id = 5
+    tw_text(mut footer, 6, "capillary geoparquet")
+    tw_list_header(mut footer, 7, 12, table.columns.len())
+    for _ci in 0..table.columns.len() {
+        // ColumnOrder union: field 1 TYPE_ORDER empty struct
+        footer.out.push(28)
+        tw_stop(mut footer)
+        tw_stop(mut footer)
+    }
+    tw_stop(mut footer)
+
+    for i in 0..footer.out.len() { out.push(footer.out[i]) }
+    for i in 0..4 { out.push(((footer.out.len() >> (8 * i)) % 256).to_u8()) }
+    for i in 0..4 { out.push([80u8, 65, 82, 49][i]) }
+    out
+}
+
+test "write then read roundtrip with geometry" {
+    let ring: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 10.0 }, geom.Point { x: 0.0, y: 0.0 },
+    ]
+    let rings: Vec<Vec<geom.Point>> = [ring]
+    let wkb_bytes = wkb.encode_polygon(rings.view_of(), true)
+    let table = Table {
+        columns: [
+            Column {
+                name: "id", kind: .Int, bools: [], ints: [1, 2],
+                doubles: [], texts: [], binaries: [], valid: [true, true],
+            },
+            Column {
+                name: "name", kind: .Text, bools: [], ints: [],
+                doubles: [], texts: ["a", "bb"], binaries: [],
+                valid: [true, true],
+            },
+            Column {
+                name: "value", kind: .Double, bools: [], ints: [],
+                doubles: [1.5, 2.5], texts: [], binaries: [],
+                valid: [true, true],
+            },
+            Column {
+                name: "geometry", kind: .Binary, bools: [], ints: [],
+                doubles: [], texts: [],
+                binaries: [wkb_bytes.clone(), wkb_bytes],
+                valid: [true, true],
+            },
+        ]
+        num_rows: 2
+        geo_metadata: ""
+        created_by: ""
+    }
+    let bytes = write(table)
+    assert bytes[0] == 80
+    let back = read(bytes.view_of())
+    assert back.is_ok()
+    if back is .Ok(t) {
+        assert t.num_rows == 2
+        assert t.columns.len() == 4
+        assert t.columns[0].ints[1] == 2
+        assert t.columns[1].texts[1] == "bb"
+        assert t.columns[2].doubles[0] == 1.5
+        let geoms = geometries(t)
+        assert geoms.is_ok()
+        if geoms is .Ok(gs) {
+            assert gs.len() == 2
+            assert gs[0].rings[0][1].x == 10.0
+        }
+    }
+    let bad: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    assert read(bad.view_of()).is_err()
+}
+

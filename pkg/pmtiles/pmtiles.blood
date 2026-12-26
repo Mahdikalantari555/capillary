@@ -1,0 +1,553 @@
+namespace pmtiles
+
+// PMTiles v3 archive writer/reader, own implementation, no dependency
+// beyond pkg/tiles for bounds. Layout: 127-byte header, root directory
+// (varint entries), JSON metadata, leaf directories, tile data.
+// Written archives are clustered, root-directory only, with
+// uncompressed directories/metadata and tile payloads stored as-is.
+// The reader also follows leaf directories and zstd-compressed
+// internal sections; gzip/brotli internal compression is rejected.
+
+@derive(Show)
+pub struct Header {
+    pub root_offset: u64
+    pub root_length: u64
+    pub metadata_offset: u64
+    pub metadata_length: u64
+    pub leaf_offset: u64
+    pub leaf_length: u64
+    pub data_offset: u64
+    pub data_length: u64
+    pub addressed_tiles: u64
+    pub tile_entries: u64
+    pub tile_contents: u64
+    pub clustered: bool
+    pub internal_compression: u64
+    pub tile_compression: u64
+    pub tile_type: u64
+    pub min_zoom: u64
+    pub max_zoom: u64
+    pub min_lon: f64
+    pub min_lat: f64
+    pub max_lon: f64
+    pub max_lat: f64
+    pub center_zoom: u64
+    pub center_lon: f64
+    pub center_lat: f64
+}
+
+@derive(Copy, Show)
+pub struct Entry {
+    pub tile_id: u64
+    pub offset: u64
+    pub length: u64
+    pub run_length: u64
+}
+
+pub struct TileInput {
+    pub z: u64
+    pub x: u64
+    pub y: u64
+    pub data: Vec<u8>
+}
+
+// --- Hilbert tile ids ---
+
+priv fn rotate(n: u64, x: u64, y: u64, rx: u64, ry: u64) -> (u64, u64) {
+    let nx = x
+    let ny = y
+    if ry == 0 {
+        if rx == 1 {
+            nx = n - 1 - x
+            ny = n - 1 - y
+        }
+        let tmp = nx
+        nx = ny
+        ny = tmp
+    }
+    (nx, ny)
+}
+
+/// Hilbert curve distance of (x, y) on a 2^z grid.
+pub fn hilbert_d(z: u64, x_in: u64, y_in: u64) -> u64 {
+    let n = 1u64 << z
+    let x = x_in
+    let y = y_in
+    let d: u64 = 0
+    let s = n / 2
+    while s > 0 {
+        let rx = if x & s != 0 { 1 } else { 0 }
+        let ry = if y & s != 0 { 1 } else { 0 }
+        d += s * s * ((3 * rx) ^ ry)
+        let rotated = rotate(n, x, y, rx, ry)
+        x = rotated.0
+        y = rotated.1
+        s = s / 2
+    }
+    d
+}
+
+/// PMTiles tile id: cumulative tiles before zoom z plus Hilbert index.
+pub fn tile_id(z: u64, x: u64, y: u64) -> u64 {
+    let acc: u64 = 0
+    let zoom: u64 = 0
+    while zoom < z {
+        acc += 1u64 << (2 * zoom)
+        zoom += 1
+    }
+    acc + hilbert_d(z, x, y)
+}
+
+/// Inverse of tile_id: returns (z, x, y).
+pub fn id_to_tile(id_in: u64) -> (u64, u64, u64) {
+    let id = id_in
+    let z: u64 = 0
+    while true {
+        let count = 1u64 << (2 * z)
+        if id < count { break }
+        id -= count
+        z += 1
+    }
+    let n = 1u64 << z
+    let x: u64 = 0
+    let y: u64 = 0
+    let t = id
+    let s: u64 = 1
+    while s < n {
+        let rx = 1 & (t / 2)
+        let ry = 1 & (t ^ rx)
+        let rotated = rotate(s, x, y, rx, ry)
+        x = rotated.0
+        y = rotated.1
+        if rx == 1 { x += s }
+        if ry == 1 { y += s }
+        t = t / 4
+        s = s * 2
+    }
+    (z, x, y)
+}
+
+// --- byte helpers ---
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8 { out.push(((v >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn push_i32_le(mut out: Vec<u8>, v: i64) {
+    let bits = if v >= 0 { v.to_u64() } else { (4294967296 + v).to_u64() }
+    for i in 0..4 { out.push(((bits >> (8 * i)) % 256).to_u8()) }
+}
+
+priv fn u64_le(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() << (8 * i) }
+    }
+    v
+}
+
+priv fn i32_le(bytes: [u8], at: u64) -> i64 {
+    let v: u64 = 0
+    for i in 0..4 {
+        if at + i < bytes.len() { v += bytes[at + i].to_u64() << (8 * i) }
+    }
+    if v >= 2147483648 { v.to_i64() - 4294967296 } else { v.to_i64() }
+}
+
+priv fn varint(mut out: Vec<u8>, value_in: u64) {
+    let value = value_in
+    while value >= 128 {
+        out.push(((value % 128) + 128).to_u8())
+        value = value / 128
+    }
+    out.push(value.to_u8())
+}
+
+priv fn read_varint(bytes: [u8], at_in: u64) -> (u64, u64) {
+    let value: u64 = 0
+    let shift: u64 = 0
+    let at = at_in
+    while at < bytes.len() {
+        let b = bytes[at].to_u64()
+        value += (b % 128) << shift
+        at += 1
+        if b < 128 { break }
+        shift += 7
+    }
+    (value, at)
+}
+
+// --- directory codec ---
+
+priv fn encode_directory(entries: [Entry]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(entries.len() * 8 + 8)
+    varint(mut out, entries.len())
+    let last_id: u64 = 0
+    for i in 0..entries.len() {
+        varint(mut out, entries[i].tile_id - last_id)
+        last_id = entries[i].tile_id
+    }
+    for i in 0..entries.len() { varint(mut out, entries[i].run_length) }
+    for i in 0..entries.len() { varint(mut out, entries[i].length) }
+    for i in 0..entries.len() {
+        if i > 0 && entries[i].offset == entries[i - 1].offset + entries[i - 1].length {
+            varint(mut out, 0)
+        } else {
+            varint(mut out, entries[i].offset + 1)
+        }
+    }
+    out
+}
+
+priv fn decode_directory(bytes: [u8]) -> Vec<Entry> {
+    let entries: Vec<Entry> = Vec.with_capacity(64)
+    let first = read_varint(bytes, 0)
+    let count = first.0
+    let at = first.1
+    let ids: Vec<u64> = Vec.with_capacity(count)
+    let last_id: u64 = 0
+    for _i in 0..count {
+        let r = read_varint(bytes, at)
+        at = r.1
+        last_id += r.0
+        ids.push(last_id)
+    }
+    let runs: Vec<u64> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let r = read_varint(bytes, at)
+        at = r.1
+        runs.push(r.0)
+    }
+    let lengths: Vec<u64> = Vec.with_capacity(count)
+    for _i in 0..count {
+        let r = read_varint(bytes, at)
+        at = r.1
+        lengths.push(r.0)
+    }
+    for i in 0..count {
+        let r = read_varint(bytes, at)
+        at = r.1
+        let offset = if r.0 == 0 && i > 0 {
+            entries[i - 1].offset + entries[i - 1].length
+        } else {
+            r.0 - 1
+        }
+        entries.push(Entry {
+            tile_id: ids[i], offset, length: lengths[i], run_length: runs[i]
+        })
+    }
+    entries
+}
+
+// --- writer ---
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Write a PMTiles v3 archive. tile_type: 1=mvt, 2=png, 3=jpeg,
+/// 4=webp, 5=avif, 0=unknown. Payloads are stored uncompressed
+/// (tile_compression=none); identical payloads are deduplicated and
+/// consecutive tile ids sharing a payload merge into run lengths.
+pub fn write_archive(inputs: [TileInput], tile_type: u64, metadata: str) -> Vec<u8> {
+    // Sort input indices by tile id (insertion sort; archives here are
+    // built from modest tile sets).
+    let order: Vec<u64> = Vec.with_capacity(inputs.len())
+    for i in 0..inputs.len() { order.push(i) }
+    for i in 1..order.len() {
+        let j = i
+        while j > 0 {
+            let a = inputs[order[j - 1]]
+            let b = inputs[order[j]]
+            if tile_id(a.z, a.x, a.y) <= tile_id(b.z, b.x, b.y) { break }
+            let tmp = order[j - 1]
+            order[j - 1] = order[j]
+            order[j] = tmp
+            j -= 1
+        }
+    }
+
+    let contents: Vec<Vec<u8>> = Vec.with_capacity(inputs.len())
+    let content_offsets: Vec<u64> = Vec.with_capacity(inputs.len())
+    let data_len: u64 = 0
+    let entries: Vec<Entry> = Vec.with_capacity(inputs.len())
+    let min_zoom: u64 = 0
+    let max_zoom: u64 = 0
+    let first_tile = true
+    let min_lon: f64 = 180.0
+    let min_lat: f64 = 90.0
+    let max_lon: f64 = -180.0
+    let max_lat: f64 = -90.0
+
+    for oi in 0..order.len() {
+        let input = inputs[order[oi]]
+        if first_tile || input.z < min_zoom { min_zoom = input.z }
+        if first_tile || input.z > max_zoom { max_zoom = input.z }
+        first_tile = false
+        let bounds = tiles.tile_bounds(tiles.Tile { z: input.z, x: input.x, y: input.y })
+        if bounds.0 < min_lon { min_lon = bounds.0 }
+        if bounds.1 < min_lat { min_lat = bounds.1 }
+        if bounds.2 > max_lon { max_lon = bounds.2 }
+        if bounds.3 > max_lat { max_lat = bounds.3 }
+
+        let found: i64 = -1
+        for c in 0..contents.len() {
+            if bytes_equal(contents[c].view_of(), input.data.view_of()) {
+                found = c.to_i64()
+            }
+        }
+        let offset: u64 = 0
+        if found >= 0 {
+            offset = content_offsets[found.to_u64()]
+        } else {
+            offset = data_len
+            contents.push(input.data.clone())
+            content_offsets.push(offset)
+            data_len += input.data.len()
+        }
+        let id = tile_id(input.z, input.x, input.y)
+        let merged = false
+        if entries.len() > 0 {
+            let last = entries[entries.len() - 1]
+            if last.offset == offset && last.length == input.data.len()
+                && id == last.tile_id + last.run_length {
+                entries[entries.len() - 1] = Entry {
+                    tile_id: last.tile_id, offset: last.offset,
+                    length: last.length, run_length: last.run_length + 1
+                }
+                merged = true
+            }
+        }
+        if !merged {
+            entries.push(Entry {
+                tile_id: id, offset, length: input.data.len(), run_length: 1
+            })
+        }
+    }
+    if inputs.len() == 0 {
+        min_lon = -180.0
+        min_lat = -85.0
+        max_lon = 180.0
+        max_lat = 85.0
+    }
+
+    let directory = encode_directory(entries.view_of())
+    let metadata_bytes = std.bytes.of_str(metadata)
+    let root_offset: u64 = 127
+    let metadata_offset = root_offset + directory.len()
+    let leaf_offset = metadata_offset + metadata_bytes.len()
+    let data_offset = leaf_offset
+
+    let out: Vec<u8> = Vec.with_capacity(data_offset + data_len)
+    let magic = std.bytes.of_str("PMTiles")
+    for i in 0..magic.len() { out.push(magic[i]) }
+    out.push(3)
+    push_u64_le(mut out, root_offset)
+    push_u64_le(mut out, directory.len())
+    push_u64_le(mut out, metadata_offset)
+    push_u64_le(mut out, metadata_bytes.len())
+    push_u64_le(mut out, leaf_offset)
+    push_u64_le(mut out, 0)
+    push_u64_le(mut out, data_offset)
+    push_u64_le(mut out, data_len)
+    push_u64_le(mut out, inputs.len())
+    push_u64_le(mut out, entries.len())
+    push_u64_le(mut out, contents.len())
+    out.push(1)
+    out.push(1)
+    out.push(1)
+    out.push(tile_type.to_u8())
+    out.push(min_zoom.to_u8())
+    out.push(max_zoom.to_u8())
+    push_i32_le(mut out, (min_lon * 10000000.0).to_i64())
+    push_i32_le(mut out, (min_lat * 10000000.0).to_i64())
+    push_i32_le(mut out, (max_lon * 10000000.0).to_i64())
+    push_i32_le(mut out, (max_lat * 10000000.0).to_i64())
+    out.push(min_zoom.to_u8())
+    push_i32_le(mut out, ((min_lon + max_lon) / 2.0 * 10000000.0).to_i64())
+    push_i32_le(mut out, ((min_lat + max_lat) / 2.0 * 10000000.0).to_i64())
+    for i in 0..directory.len() { out.push(directory[i]) }
+    for i in 0..metadata_bytes.len() { out.push(metadata_bytes[i]) }
+    for c in 0..contents.len() {
+        for i in 0..contents[c].len() { out.push(contents[c][i]) }
+    }
+    out
+}
+
+// --- reader ---
+
+pub fn read_header(bytes: [u8]) -> Option<Header> {
+    if bytes.len() < 127 { return .None }
+    let magic = std.bytes.of_str("PMTiles")
+    for i in 0..7 {
+        if bytes[i] != magic[i] { return .None }
+    }
+    if bytes[7] != 3 { return .None }
+    .Some(Header {
+        root_offset: u64_le(bytes, 8)
+        root_length: u64_le(bytes, 16)
+        metadata_offset: u64_le(bytes, 24)
+        metadata_length: u64_le(bytes, 32)
+        leaf_offset: u64_le(bytes, 40)
+        leaf_length: u64_le(bytes, 48)
+        data_offset: u64_le(bytes, 56)
+        data_length: u64_le(bytes, 64)
+        addressed_tiles: u64_le(bytes, 72)
+        tile_entries: u64_le(bytes, 80)
+        tile_contents: u64_le(bytes, 88)
+        clustered: bytes[96] == 1
+        internal_compression: bytes[97].to_u64()
+        tile_compression: bytes[98].to_u64()
+        tile_type: bytes[99].to_u64()
+        min_zoom: bytes[100].to_u64()
+        max_zoom: bytes[101].to_u64()
+        min_lon: i32_le(bytes, 102).to_f64() / 10000000.0
+        min_lat: i32_le(bytes, 106).to_f64() / 10000000.0
+        max_lon: i32_le(bytes, 110).to_f64() / 10000000.0
+        max_lat: i32_le(bytes, 114).to_f64() / 10000000.0
+        center_zoom: bytes[118].to_u64()
+        center_lon: i32_le(bytes, 119).to_f64() / 10000000.0
+        center_lat: i32_le(bytes, 123).to_f64() / 10000000.0
+    })
+}
+
+priv fn section(bytes: [u8], offset: u64, length: u64, compression: u64) -> Option<Vec<u8>> {
+    if offset + length > bytes.len() { return .None }
+    let raw: Vec<u8> = Vec.with_capacity(length)
+    for i in 0..length { raw.push(bytes[offset + i]) }
+    if compression == 1 || compression == 0 {
+        return .Some(raw)
+    }
+    if compression == 4 {
+        let out = std.compress.zstd.decompress(raw.view_of(), 268435456)
+            ?? return .None
+        return .Some(out)
+    }
+    .None
+}
+
+/// Root directory entries of an archive.
+pub fn root_entries(bytes: [u8]) -> Vec<Entry> {
+    let header = read_header(bytes)
+    if header is .None { return [] }
+    let h = header ?? Header {
+        root_offset: 0, root_length: 0, metadata_offset: 0, metadata_length: 0,
+        leaf_offset: 0, leaf_length: 0, data_offset: 0, data_length: 0,
+        addressed_tiles: 0, tile_entries: 0, tile_contents: 0,
+        clustered: false, internal_compression: 1, tile_compression: 1,
+        tile_type: 0, min_zoom: 0, max_zoom: 0,
+        min_lon: 0.0, min_lat: 0.0, max_lon: 0.0, max_lat: 0.0,
+        center_zoom: 0, center_lon: 0.0, center_lat: 0.0
+    }
+    let dir = section(bytes, h.root_offset, h.root_length, h.internal_compression)
+    if dir is .None { return [] }
+    decode_directory((dir ?? []).view_of())
+}
+
+priv fn find_entry(entries: [Entry], id: u64) -> Option<Entry> {
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.run_length == 0 {
+            if id >= e.tile_id { continue }
+            return .None
+        }
+        if id >= e.tile_id && id < e.tile_id + e.run_length {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+/// Fetch one tile payload by z/x/y, following leaf directories.
+/// Payload is returned as stored (see Header.tile_compression).
+pub fn get_tile(bytes: [u8], z: u64, x: u64, y: u64) -> Option<Vec<u8>> {
+    let header = read_header(bytes)
+    if header is .None { return .None }
+    let h = header ?? Header {
+        root_offset: 0, root_length: 0, metadata_offset: 0, metadata_length: 0,
+        leaf_offset: 0, leaf_length: 0, data_offset: 0, data_length: 0,
+        addressed_tiles: 0, tile_entries: 0, tile_contents: 0,
+        clustered: false, internal_compression: 1, tile_compression: 1,
+        tile_type: 0, min_zoom: 0, max_zoom: 0,
+        min_lon: 0.0, min_lat: 0.0, max_lon: 0.0, max_lat: 0.0,
+        center_zoom: 0, center_lon: 0.0, center_lat: 0.0
+    }
+    let id = tile_id(z, x, y)
+    let entries = root_entries(bytes)
+    let entry = find_entry(entries.view_of(), id)
+    if entry is .None {
+        // Maybe the id falls under a leaf-directory entry.
+        let leaf: Option<Entry> = .None
+        for i in 0..entries.len() {
+            if entries[i].run_length == 0 && entries[i].tile_id <= id {
+                leaf = .Some(entries[i])
+            }
+        }
+        if leaf is .None { return .None }
+        let leaf_entry = leaf ?? Entry { tile_id: 0, offset: 0, length: 0, run_length: 0 }
+        let dir = section(
+            bytes, h.leaf_offset + leaf_entry.offset, leaf_entry.length,
+            h.internal_compression,
+        )
+        if dir is .None { return .None }
+        let leaf_entries = decode_directory((dir ?? []).view_of())
+        entry = find_entry(leaf_entries.view_of(), id)
+        if entry is .None { return .None }
+    }
+    let e = entry ?? Entry { tile_id: 0, offset: 0, length: 0, run_length: 0 }
+    let start = h.data_offset + e.offset
+    if start + e.length > bytes.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(e.length)
+    for i in 0..e.length { out.push(bytes[start + i]) }
+    .Some(out)
+}
+
+test "hilbert tile id known values and roundtrip" {
+    assert tile_id(0, 0, 0) == 0
+    assert tile_id(1, 0, 0) == 1
+    assert tile_id(1, 0, 1) == 2
+    assert tile_id(1, 1, 1) == 3
+    assert tile_id(1, 1, 0) == 4
+    let t = id_to_tile(tile_id(12, 2621, 1610))
+    assert t.0 == 12 && t.1 == 2621 && t.2 == 1610
+    let t2 = id_to_tile(tile_id(5, 17, 9))
+    assert t2.0 == 5 && t2.1 == 17 && t2.2 == 9
+}
+
+test "archive write and read roundtrip with dedup" {
+    let inputs: Vec<TileInput> = [
+        TileInput { z: 1, x: 1, y: 0, data: [9, 9, 9] },
+        TileInput { z: 0, x: 0, y: 0, data: [1, 2, 3, 4] },
+        TileInput { z: 1, x: 0, y: 0, data: [9, 9, 9] },
+        TileInput { z: 1, x: 0, y: 1, data: [9, 9, 9] },
+    ]
+    let archive = write_archive(inputs.view_of(), 1, "{\"name\":\"test\"}")
+    let header = read_header(archive.view_of())
+    assert header.is_some()
+    let h = header ?? Header {
+        root_offset: 0, root_length: 0, metadata_offset: 0, metadata_length: 0,
+        leaf_offset: 0, leaf_length: 0, data_offset: 0, data_length: 0,
+        addressed_tiles: 0, tile_entries: 0, tile_contents: 0,
+        clustered: false, internal_compression: 1, tile_compression: 1,
+        tile_type: 0, min_zoom: 0, max_zoom: 0,
+        min_lon: 0.0, min_lat: 0.0, max_lon: 0.0, max_lat: 0.0,
+        center_zoom: 0, center_lon: 0.0, center_lat: 0.0
+    }
+    assert h.addressed_tiles == 4
+    assert h.tile_contents == 2
+    assert h.min_zoom == 0 && h.max_zoom == 1
+    assert h.tile_type == 1
+    let root = get_tile(archive.view_of(), 0, 0, 0)
+    assert root.is_some()
+    assert (root ?? []).len() == 4
+    let deduped = get_tile(archive.view_of(), 1, 0, 1)
+    assert deduped.is_some()
+    assert (deduped ?? [])[0] == 9
+    let missing = get_tile(archive.view_of(), 1, 1, 1)
+    assert missing.is_none()
+    assert root_entries(archive.view_of()).len() == h.tile_entries
+}

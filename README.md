@@ -101,3 +101,23 @@ pub fn main() fails { capillary.Error } {
 ## License
 
 MIT. Built with help from an AI agent, reviewed and published by a human.
+
+## Status (2026-12-26)
+
+Implemented and tested (35 tests): array, grid, indices, geotiff
+(reader/writer, classic+BigTIFF, LZW/deflate/zstd, Predictor 2/3),
+crs (UTM/Web Mercator), geom, rastervector (zonal stats, class masking),
+kernels (resample, rasterise, polygonise, temporal mean), geojson,
+index, eo (Sentinel-2/Landsat/HLS/Sentinel-1 registry, calibration, dB),
+warp (UTM zone to zone), tiles (slippy math, MVT points), stac
+(item/asset parsing), shapefile (polygon read/write), exec
+(deterministic chunked stats), CLI (info/ndvi/ndvi-write).
+
+Also implemented: wkb, pmtiles (v3 writer/reader), shapefile DBF
+attributes, geopackage (direct SQLite parsing, GDAL-verified),
+flatgeobuf (GDAL-verified), geoparquet (plain/uncompressed,
+pyarrow-verified).
+
+Known limits, tracked in docs/ROADMAP.md: GeoParquet compression and
+dictionary encoding, Multi-geometry in WKB/GeoPackage, full STAC
+search client, Sentinel-1 terrain correction, WASM CLI filesystem.

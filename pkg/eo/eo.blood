@@ -1,0 +1,92 @@
+namespace eo
+
+// Earth-observation sensor registry: optical and SAR, one model.
+// Sentinel-1 is a first-class citizen here, not an afterthought.
+
+@derive(Copy, Eq, Show)
+pub enum Sensor {
+    Sentinel2
+    Landsat8
+    Landsat9
+    HlsL30
+    HlsS30
+    Sentinel1
+}
+
+pub struct BandSpec {
+    pub name: str
+    pub wavelength_nm: f64
+    pub resolution_m: f64
+    pub scale: f64
+    pub offset: f64
+}
+
+pub fn bands(sensor: Sensor) -> Vec<BandSpec> {
+    if sensor is .Sentinel2 {
+        return [
+            BandSpec { name: "B02", wavelength_nm: 490.0, resolution_m: 10.0, scale: 0.0001, offset: 0.0 },
+            BandSpec { name: "B03", wavelength_nm: 560.0, resolution_m: 10.0, scale: 0.0001, offset: 0.0 },
+            BandSpec { name: "B04", wavelength_nm: 665.0, resolution_m: 10.0, scale: 0.0001, offset: 0.0 },
+            BandSpec { name: "B08", wavelength_nm: 842.0, resolution_m: 10.0, scale: 0.0001, offset: 0.0 },
+            BandSpec { name: "B11", wavelength_nm: 1610.0, resolution_m: 20.0, scale: 0.0001, offset: 0.0 },
+            BandSpec { name: "B12", wavelength_nm: 2190.0, resolution_m: 20.0, scale: 0.0001, offset: 0.0 },
+            BandSpec { name: "SCL", wavelength_nm: 0.0, resolution_m: 20.0, scale: 1.0, offset: 0.0 },
+        ]
+    }
+    if sensor is .Sentinel1 {
+        // SAR backscatter: wavelength is C-band radar, resolution is
+        // ground-range; scale converts stored DN to linear power.
+        return [
+            BandSpec { name: "VV", wavelength_nm: 55500000.0, resolution_m: 10.0, scale: 1.0, offset: 0.0 },
+            BandSpec { name: "VH", wavelength_nm: 55500000.0, resolution_m: 10.0, scale: 1.0, offset: 0.0 },
+        ]
+    }
+    // Landsat / HLS family.
+    [
+        BandSpec { name: "blue", wavelength_nm: 482.0, resolution_m: 30.0, scale: 0.0000275, offset: -0.2 },
+        BandSpec { name: "green", wavelength_nm: 561.0, resolution_m: 30.0, scale: 0.0000275, offset: -0.2 },
+        BandSpec { name: "red", wavelength_nm: 655.0, resolution_m: 30.0, scale: 0.0000275, offset: -0.2 },
+        BandSpec { name: "nir08", wavelength_nm: 865.0, resolution_m: 30.0, scale: 0.0000275, offset: -0.2 },
+        BandSpec { name: "swir16", wavelength_nm: 1610.0, resolution_m: 30.0, scale: 0.0000275, offset: -0.2 },
+        BandSpec { name: "swir22", wavelength_nm: 2200.0, resolution_m: 30.0, scale: 0.0000275, offset: -0.2 },
+    ]
+}
+
+pub fn find_band(sensor: Sensor, name: str) -> Option<BandSpec> {
+    let specs = bands(sensor)
+    for i in 0..specs.len() {
+        if specs[i].name == name { return .Some(specs[i].clone()) }
+    }
+    .None
+}
+
+/// Apply radiometric scale/offset to a grid (DN -> reflectance).
+pub fn calibrate(move g: grid.Grid, spec: BandSpec) -> grid.Grid {
+    for i in 0..g.values.len() {
+        if g.validity[i] is .Valid {
+            g.values[i] = g.values[i] * spec.scale + spec.offset
+        }
+    }
+    g
+}
+
+/// SAR linear power to decibels; non-positive power is masked.
+pub fn to_db(move g: grid.Grid) -> grid.Grid {
+    for i in 0..g.values.len() {
+        if g.validity[i] is .Valid {
+            if g.values[i] > 0.0 {
+                g.values[i] = 10.0 * std.f64.ln(g.values[i]) / std.f64.ln(10.0)
+            } else {
+                g.validity[i] = .Masked
+            }
+        }
+    }
+    g
+}
+
+test "sensor registry covers optical and SAR" {
+    assert find_band(.Sentinel2, "B08").is_some()
+    assert find_band(.Sentinel1, "VV").is_some()
+    assert find_band(.Sentinel1, "B08").is_none()
+    assert bands(.HlsL30).len() == 6
+}

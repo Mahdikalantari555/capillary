@@ -1,0 +1,52 @@
+namespace exec
+
+// Deterministic chunked execution: statistics computed in fixed-size
+// row chunks with a fixed reduction order, so results are identical
+// regardless of machine or thread count.
+
+pub fn chunked_stats(g: grid.Grid, chunk_rows: u64) -> Option<array.Stats> {
+    let rows = if chunk_rows == 0 { 256 } else { chunk_rows }
+    let sum: f64 = 0.0
+    let valid: u64 = 0
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    let row: u64 = 0
+    while row < g.height {
+        let end = if row + rows <= g.height { row + rows } else { g.height }
+        for r in row..end {
+            for c in 0..g.width {
+                let idx = r * g.width + c
+                if g.validity[idx] is .Valid {
+                    let v = g.values[idx]
+                    if valid == 0 || v < min { min = v }
+                    if valid == 0 || v > max { max = v }
+                    sum += v
+                    valid += 1
+                }
+            }
+        }
+        row = end
+    }
+    if valid == 0 { return .None }
+    .Some(array.Stats {
+        mean: sum / valid.to_f64(), min, max, valid,
+        total: g.width * g.height
+    })
+}
+
+test "chunked stats match direct stats" {
+    let validity: Vec<array.Validity> = [.Valid, .Masked, .Valid, .Valid]
+    let g = grid.Grid {
+        width: 2, height: 2, epsg: 32639,
+        transform: grid.Affine {
+            origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+            origin_y: 20.0, col_rotation: 0.0, pixel_height: -10.0,
+        },
+        values: [1.0, 100.0, 3.0, 5.0], validity
+    }
+    let s = chunked_stats(g, 1)
+    assert s.is_some()
+    let st = s ?? array.Stats { mean: 0.0, min: 0.0, max: 0.0, valid: 0, total: 0 }
+    assert st.mean == 3.0
+    assert st.valid == 3
+}
