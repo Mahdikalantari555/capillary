@@ -2,7 +2,7 @@ Package {
     name: "cli"
     version: "0.1.0"
     entry: "cli.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "array" }
         Dep { name: "grid" }

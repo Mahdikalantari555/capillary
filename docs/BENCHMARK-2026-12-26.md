@@ -82,3 +82,24 @@ geometry_mask per zone.
 
 This is the presentation workload: a complete EO pipeline with no
 GDAL/Python environment, ~5.7× faster end-to-end here.
+
+### Developer experience: compile times
+
+Clean build, same machine:
+
+| | Capillary (Blood, whole library+CLI, 6311 lines) | Rust bench (one file + geo crate) |
+|---|---|---|
+| Type check | 7.2 s (`blood check`) | 19.8 s (`cargo check`) |
+| Release build | 11.4 s | 45.2 s clean |
+| Test suite | 1.4 s (35 tests, cached) | — |
+| Build artifacts | 1.5 MB workspace | 88 MB `target/` |
+| Binary | 783 KB | 468 KB |
+
+Rust incremental rebuild after touching one file: 0.3 s — faster
+than Blood's full check. Blood's advantage is cold start: no
+dependency tree to compile, because the core has no dependencies.
+
+Parallel zonal (`bench-zonal-par`, 8 chunks, PoolTasks) measured
+788 ms vs 543 ms single-threaded on this 4-core VM: data
+generation and thread overhead dominate at this size. Parallelism
+is available but not yet a win here; recorded honestly.
