@@ -40,7 +40,7 @@ pub struct Grid {
 }
 
 @derive(Copy, Eq, Show)
-pub enum GridError {
+pub enum Error {
     ShapeMismatch
     CrsMismatch
     UnknownCrs
@@ -51,7 +51,7 @@ pub fn Grid.stats(r#self: Grid) -> Option<array.Stats> {
 }
 
 /// Two grids may be combined only when shape and CRS agree.
-pub fn Grid.check_compatible(r#self: Grid, other: Grid) -> Option<GridError> {
+pub fn Grid.check_compatible(r#self: Grid, other: Grid) -> Option<Error> {
         if self.width != other.width || self.height != other.height {
             return .Some(.ShapeMismatch)
         }

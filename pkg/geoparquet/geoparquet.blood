@@ -688,7 +688,7 @@ pub fn write(table: Table) -> Vec<u8> {
     let geo = if table.geo_metadata.len() > 0 {
         table.geo_metadata.clone()
     } else {
-        "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":[]}}}".clone()
+        "{\"version\":\"1.1.0\",\"primary_column\":\"geometry\",\"columns\":{\"geometry\":{\"encoding\":\"WKB\",\"geometry_types\":[]}}}"
     }
     let footer = TWriter { out: Vec.with_capacity(1024), last_id: 0 }
     tw_i32(mut footer, 1, 2)

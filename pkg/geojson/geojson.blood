@@ -78,7 +78,7 @@ priv fn parse_coordinates(bytes: [u8], start: u64) -> (Vec<Vec<geom.Point>>, u64
 }
 
 pub fn write_rings(rings: [Vec<geom.Point>]) -> str {
-    let out = "{\"type\":\"FeatureCollection\",\"features\":[".clone()
+    let out = "{\"type\":\"FeatureCollection\",\"features\":["
     for r in 0..rings.len() {
         if r > 0 { out.push(",") }
         out.push("{\"type\":\"Feature\",\"properties\":{},\"geometry\":{\"type\":\"Polygon\",\"coordinates\":[[")
