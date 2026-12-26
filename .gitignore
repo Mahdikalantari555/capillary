@@ -2,3 +2,4 @@
 *.exe
 /capillary
 tests/fixtures/**/*.tif.tmp
+python/capillary/capillary-bin
