@@ -14,8 +14,7 @@ OUT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "tiny-aoi"
 STAC = "https://earth-search.aws.element84.com/v1/search"
 
 def search(collection, dt=None):
-    body = {"collections": [collection], "bbox": AOI, "limit": 5,
-            "sortby": [{"field": "properties.eo:cloud_cover", "direction": "asc"}]}
+    body = {"collections": [collection], "bbox": AOI, "limit": 20}
     if dt: body["datetime"] = dt
     req = urllib.request.Request(STAC, data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
@@ -44,20 +43,25 @@ def clip(url, name):
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
     meta = {"aoi_lonlat": AOI, "source": "Earth Search STAC", "rasters": []}
-    jobs = [("sentinel-2-l2a", "2024-06-01/2024-09-30",
+    jobs = [("sentinel-2-l2a", "2024-06-01T00:00:00Z/2024-09-30T23:59:59Z",
              {"blue": "s2_blue.tif", "green": "s2_green.tif", "red": "s2_red.tif",
               "nir": "s2_nir08.tif", "scl": "s2_scl.tif"}),
-            ("landsat-c2-l2", "2024-06-01/2024-09-30",
+            ("landsat-c2-l2", "2024-06-01T00:00:00Z/2024-09-30T23:59:59Z",
              {"red": "landsat_red.tif", "nir08": "landsat_nir08.tif"}),
             ("cop-dem-glo-30", None, {"data": "dem.tif"}),
             ("esa-worldcover", None, {"map": "worldcover.tif"})]
     for coll, dt, assets in jobs:
         feats = search(coll, dt)
         if not feats: continue
-        f = feats[0]
+        f = min(feats, key=lambda x: x["properties"].get("eo:cloud_cover", 100))
         for asset, name in assets.items():
             if asset in f["assets"]:
-                info = clip(f["assets"][asset]["href"], name)
+                try:
+                    info = clip(f["assets"][asset]["href"], name)
+                except Exception as e:  # e.g. Landsat requester-pays bucket
+                    meta.setdefault("skipped", []).append(
+                        {"collection": coll, "asset": asset, "error": str(e)[:200]})
+                    continue
                 info.update(collection=coll, item=f["id"], asset=asset)
                 meta["rasters"].append(info)
     # Seeded random vector fixtures inside the AOI (not real parcels).

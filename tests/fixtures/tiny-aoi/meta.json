@@ -1,0 +1,121 @@
+{
+  "aoi_lonlat": [
+    51.6695,
+    32.6495,
+    51.6705,
+    32.6505
+  ],
+  "source": "Earth Search STAC",
+  "rasters": [
+    {
+      "file": "s2_blue.tif",
+      "shape": [
+        11,
+        9
+      ],
+      "dtype": "uint16",
+      "crs": "EPSG:32639",
+      "min": 704.0,
+      "max": 2966.0,
+      "mean": 1636.0,
+      "collection": "sentinel-2-l2a",
+      "item": "S2B_39SWS_20240908_0_L2A",
+      "asset": "blue"
+    },
+    {
+      "file": "s2_green.tif",
+      "shape": [
+        11,
+        9
+      ],
+      "dtype": "uint16",
+      "crs": "EPSG:32639",
+      "min": 884.0,
+      "max": 3312.0,
+      "mean": 2046.5858585858587,
+      "collection": "sentinel-2-l2a",
+      "item": "S2B_39SWS_20240908_0_L2A",
+      "asset": "green"
+    },
+    {
+      "file": "s2_red.tif",
+      "shape": [
+        11,
+        9
+      ],
+      "dtype": "uint16",
+      "crs": "EPSG:32639",
+      "min": 1180.0,
+      "max": 3764.0,
+      "mean": 2399.7373737373737,
+      "collection": "sentinel-2-l2a",
+      "item": "S2B_39SWS_20240908_0_L2A",
+      "asset": "red"
+    },
+    {
+      "file": "s2_nir08.tif",
+      "shape": [
+        11,
+        9
+      ],
+      "dtype": "uint16",
+      "crs": "EPSG:32639",
+      "min": 1754.0,
+      "max": 4036.0,
+      "mean": 2802.4242424242425,
+      "collection": "sentinel-2-l2a",
+      "item": "S2B_39SWS_20240908_0_L2A",
+      "asset": "nir"
+    },
+    {
+      "file": "s2_scl.tif",
+      "shape": [
+        6,
+        5
+      ],
+      "dtype": "uint8",
+      "crs": "EPSG:32639",
+      "min": 5.0,
+      "max": 5.0,
+      "mean": 5.0,
+      "collection": "sentinel-2-l2a",
+      "item": "S2B_39SWS_20240908_0_L2A",
+      "asset": "scl"
+    },
+    {
+      "file": "dem.tif",
+      "shape": [
+        4,
+        4
+      ],
+      "dtype": "float32",
+      "crs": "EPSG:4326",
+      "min": 1573.67822265625,
+      "max": 1578.916259765625,
+      "mean": 1576.8203125,
+      "collection": "cop-dem-glo-30",
+      "item": "Copernicus_DSM_COG_10_N32_00_E051_00_DEM",
+      "asset": "data"
+    }
+  ],
+  "skipped": [
+    {
+      "collection": "landsat-c2-l2",
+      "asset": "red",
+      "error": "AccessDenied: Anonymous users cannot invoke requests against Requester Pays buckets. Please authenticate."
+    },
+    {
+      "collection": "landsat-c2-l2",
+      "asset": "nir08",
+      "error": "AccessDenied: Anonymous users cannot invoke requests against Requester Pays buckets. Please authenticate."
+    }
+  ],
+  "sha256": {
+    "dem.tif": "0f12512967eef86008b433811ff3164e53ef2bc3e71582361e0caa88960c1b22",
+    "s2_blue.tif": "307e28aa43f3aa5bf8f0de8fb8560f194d8d82f9707d86160ef281ad20b8d127",
+    "s2_green.tif": "e627441d456eb2756450ba8f46a49846d827042e2c67336a05c479271d1774ea",
+    "s2_nir08.tif": "b2e87992a20e798f461533afd839dc0eab85c2c430059a9bffd71c8bae13684a",
+    "s2_red.tif": "1710936d32db92b31c81d69722c64996f39e361a232dd11c826eb5014770af47",
+    "s2_scl.tif": "45623056839c5d03ae4a9155224fb441fa695a06b37a23f3657dc96aea429f84"
+  }
+}

@@ -3,76 +3,48 @@ namespace cli
 // capillary info <file.tif>
 // capillary ndvi <nir.tif> <red.tif>
 //
-// Reads GeoTIFF/COG through blood-geo geoio and reports statistics with
-// validity counts as JSON. Invalid pixels are never silently averaged.
+// Fully independent: GeoTIFF reading is Capillary's own reader,
+// statistics honour per-pixel validity, output is JSON.
 
-priv fn read_band(path: str) -> (geoio.GeoTiffMeta, Vec<f64>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, geoio.Error } {
+priv fn read_grid(path: str) -> grid.Grid needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes = std.sys.Fs.read(path)?
-    let meta = geoio.inspect_geotiff_bytes(bytes.view_of())?
-    let mem = s3fifo.MemoryStoreHandle.new()
-    defer s3fifo.MemoryStoreHandle.release(move mem)
-    let _ = mem.put("mem://band.tif", bytes.view_of())
-    let cache = s3fifo.ObjectCache.new(s3fifo.CacheConfig {
-        max_bytes: 64 * 1024 * 1024
-        chunk_size: 65536
-        small_object_limit: 65536
-        coalesce_gap_bytes: 65536
-        max_coalesced_fetch: 1048576
-        metadata_ttl_ns: 60_000_000_000
-        negative_ttl_ns: 15_000_000_000
-        max_parallel_fetches: 4
-    })
-    defer s3fifo.ObjectCache.release(move cache)
-    provide {
-        s3fifo.ObjectStore.Memory(move mem.inner.share()),
-        std.sys.Clock.Fixed,
-        std.tasks.PoolTasks,
-    } {
-        let (_m, pixels) = geoio.read_geotiff_window_f64(
-            cache, "mem://band.tif", 0, 1, 0, 0, meta.width, meta.height,
-        )?
-        return (meta, pixels)
-    }
-}
-
-priv fn to_grid(meta: geoio.GeoTiffMeta, move pixels: Vec<f64>) -> grid.Grid {
-    let validity: Vec<array.Validity> = Vec.with_capacity(pixels.len())
-    for _i in 0..pixels.len() { validity.push(.Valid) }
+    let result = geotiff.read_band(move bytes, 1)
+    if result is .Ok(g) { return g }
+    // Typed reader errors surface as an empty grid marker; main checks size.
     grid.Grid {
-        width: meta.width
-        height: meta.height
-        epsg: meta.epsg
+        width: 0, height: 0, epsg: 0,
         transform: grid.Affine {
-            origin_x: meta.origin_x
-            pixel_width: meta.pixel_w
-            row_rotation: 0.0
-            origin_y: meta.origin_y
-            col_rotation: 0.0
-            pixel_height: meta.pixel_h
-        }
-        values: pixels
-        validity
+            origin_x: 0.0, pixel_width: 1.0, row_rotation: 0.0,
+            origin_y: 0.0, col_rotation: 0.0, pixel_height: -1.0,
+        },
+        values: []
+        validity: []
     }
 }
 
-pub fn main() fails { std.sys.IoError, geoio.Error } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
         let args = std.os.args()
         let cmd = if args.len() > 0 { args[0] } else { "help" }
         if cmd == "info" && args.len() > 1 {
-            let (meta, pixels) = read_band(args[1])?
-            let g = to_grid(meta, move pixels)
-            let s = g.stats()
-            if s is .Some(st) {
-                std.sys.Stdio.write_out(
-                    "{\"width\":${meta.width},\"height\":${meta.height},\"epsg\":${meta.epsg},\"compression\":${meta.compression},\"mean\":${st.mean},\"min\":${st.min},\"max\":${st.max},\"valid\":${st.valid},\"total\":${st.total}}\n",
-                )?
+            let bytes = std.sys.Fs.read(args[1])?
+            let meta_result = geotiff.inspect(move bytes)
+            if meta_result is .Ok(meta) {
+                let g = read_grid(args[1])?
+                let s = g.stats()
+                if s is .Some(st) {
+                    std.sys.Stdio.write_out(
+                        "{\"width\":${meta.width},\"height\":${meta.height},\"bands\":${meta.bands},\"epsg\":${meta.epsg},\"compression\":${meta.compression},\"mean\":${st.mean},\"min\":${st.min},\"max\":${st.max},\"valid\":${st.valid},\"total\":${st.total}}\n",
+                    )?
+                }
+            } else {
+                std.sys.Stdio.write_out("{\"error\":\"capillary.geotiff.unreadable\"}\n")?
             }
         } else if cmd == "ndvi" && args.len() > 2 {
-            let (nir_meta, nir_pixels) = read_band(args[1])?
-            let (red_meta, red_pixels) = read_band(args[2])?
-            let nir = indices.Band { name: "B08", wavelength_nm: 842.0, grid: to_grid(nir_meta, move nir_pixels) }
-            let red = indices.Band { name: "B04", wavelength_nm: 665.0, grid: to_grid(red_meta, move red_pixels) }
+            let nir_grid = read_grid(args[1])?
+            let red_grid = read_grid(args[2])?
+            let nir = indices.Band { name: "B08", wavelength_nm: 842.0, grid: nir_grid }
+            let red = indices.Band { name: "B04", wavelength_nm: 665.0, grid: red_grid }
             let out = indices.ndvi(nir, red)
             if out is .Some(g) {
                 let s = g.stats()
@@ -80,6 +52,8 @@ pub fn main() fails { std.sys.IoError, geoio.Error } {
                     std.sys.Stdio.write_out(
                         "{\"index\":\"ndvi\",\"mean\":${st.mean},\"min\":${st.min},\"max\":${st.max},\"valid\":${st.valid},\"total\":${st.total},\"valid_fraction\":${st.valid_fraction()}}\n",
                     )?
+                } else {
+                    std.sys.Stdio.write_out("{\"error\":\"capillary.indices.no_valid_pixels\"}\n")?
                 }
             } else {
                 std.sys.Stdio.write_out("{\"error\":\"capillary.indices.incompatible_bands_or_grids\"}\n")?

@@ -1,0 +1,491 @@
+namespace geotiff
+
+// Capillary's own GeoTIFF reader. No external geospatial dependency:
+// classic TIFF, little/big endian, strips or tiles, compression
+// none / deflate / zstd, Predictor 2 (integer) and 3 (float),
+// uint/int/float samples of 8-64 bits, chunky planar layout,
+// GeoKey EPSG, pixel scale + tiepoint or full transformation matrix,
+// GDAL nodata tag. Unsupported features fail with typed errors,
+// never with silently wrong pixels.
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotTiff
+    BigTiffUnsupported
+    Truncated
+    MissingTag
+    UnsupportedCompression
+    UnsupportedPredictor
+    UnsupportedSample
+    UnsupportedPlanar
+    DecompressFailed
+}
+
+pub struct Meta {
+    pub width: u64
+    pub height: u64
+    pub bands: u64
+    pub bits: u64
+    pub compression: u64
+    pub epsg: i32
+    pub origin_x: f64
+    pub origin_y: f64
+    pub pixel_w: f64
+    pub pixel_h: f64
+    pub nodata: Option<f64>
+}
+
+struct Reader {
+    bytes: Vec<u8>
+    le: bool
+}
+
+priv fn u16_at(r: Reader, at: u64) -> u64 {
+    if at + 2 > r.bytes.len() { return 0 }
+    let a = r.bytes[at].to_u64()
+    let b = r.bytes[at + 1].to_u64()
+    if r.le { a + b * 256 } else { a * 256 + b }
+}
+
+priv fn u32_at(r: Reader, at: u64) -> u64 {
+    if at + 4 > r.bytes.len() { return 0 }
+    let v: u64 = 0
+    if r.le {
+        for i in 0..4 { v += r.bytes[at + i].to_u64() << (8 * i) }
+    } else {
+        for i in 0..4 { v = v * 256 + r.bytes[at + i].to_u64() }
+    }
+    v
+}
+
+priv fn f64_at(r: Reader, at: u64) -> f64 {
+    let bits: u64 = 0
+    if r.le {
+        for i in 0..8 {
+            if at + i < r.bytes.len() { bits += r.bytes[at + i].to_u64() << (8 * i) }
+        }
+    } else {
+        for i in 0..8 {
+            bits = bits * 256
+            if at + i < r.bytes.len() { bits += r.bytes[at + i].to_u64() }
+        }
+    }
+    std.f64.from_bits(bits)
+}
+
+// One IFD entry, values resolved to u64 list or f64 list on demand.
+@derive(Copy)
+struct Tag {
+    id: u64
+    typ: u64
+    count: u64
+    value_at: u64
+}
+
+priv fn type_size(typ: u64) -> u64 {
+    if typ == 1 || typ == 2 || typ == 6 || typ == 7 { 1 }
+    else if typ == 3 || typ == 8 { 2 }
+    else if typ == 4 || typ == 9 || typ == 11 { 4 }
+    else if typ == 5 || typ == 10 || typ == 12 { 8 }
+    else { 1 }
+}
+
+priv fn tag_values(r: Reader, t: Tag) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(t.count)
+    let size = type_size(t.typ)
+    let base = if t.count * size <= 4 { t.value_at } else { u32_at(r, t.value_at) }
+    for i in 0..t.count {
+        let at = base + i * size
+        let v = if size == 1 {
+            if at < r.bytes.len() { r.bytes[at].to_u64() } else { 0 }
+        } else if size == 2 {
+            u16_at(r, at)
+        } else {
+            u32_at(r, at)
+        }
+        out.push(v)
+    }
+    out
+}
+
+priv fn tag_doubles(r: Reader, t: Tag) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(t.count)
+    let size = type_size(t.typ)
+    let base = if t.count * size <= 4 { t.value_at } else { u32_at(r, t.value_at) }
+    for i in 0..t.count {
+        out.push(f64_at(r, base + i * 8))
+    }
+    out
+}
+
+priv fn find(tags: [Tag], id: u64) -> Option<Tag> {
+    for i in 0..tags.len() {
+        if tags[i].id == id { return .Some(tags[i]) }
+    }
+    .None
+}
+
+priv fn first_value(r: Reader, tags: [Tag], id: u64, fallback: u64) -> u64 {
+    let t = find(tags, id)
+    if t is .Some(tag) {
+        let vs = tag_values(r, tag)
+        if vs.len() > 0 { return vs[0] }
+    }
+    fallback
+}
+
+struct Parsed {
+    reader: Reader
+    tags: Vec<Tag>
+    meta: Meta
+    predictor: u64
+    sample_format: u64
+    planar: u64
+}
+
+priv fn parse(move bytes: Vec<u8>) -> Result<Parsed, Error> {
+    if bytes.len() < 8 { return .Err(.Truncated) }
+    let le = bytes[0] == 73 && bytes[1] == 73
+    let be = bytes[0] == 77 && bytes[1] == 77
+    if !le && !be { return .Err(.NotTiff) }
+    let r = Reader { bytes, le }
+    let magic = u16_at(r, 2)
+    if magic == 43 { return .Err(.BigTiffUnsupported) }
+    if magic != 42 { return .Err(.NotTiff) }
+    let ifd_at = u32_at(r, 4)
+    if ifd_at + 2 > r.bytes.len() { return .Err(.Truncated) }
+    let n = u16_at(r, ifd_at)
+    let tags: Vec<Tag> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = ifd_at + 2 + i * 12
+        if at + 12 > r.bytes.len() { return .Err(.Truncated) }
+        tags.push(Tag {
+            id: u16_at(r, at)
+            typ: u16_at(r, at + 2)
+            count: u32_at(r, at + 4)
+            value_at: at + 8
+        })
+    }
+    let width = first_value(r, tags.view_of(), 256, 0)
+    let height = first_value(r, tags.view_of(), 257, 0)
+    if width == 0 || height == 0 { return .Err(.MissingTag) }
+    let bands = first_value(r, tags.view_of(), 277, 1)
+    let bits = first_value(r, tags.view_of(), 258, 8)
+    let compression = first_value(r, tags.view_of(), 259, 1)
+    let predictor = first_value(r, tags.view_of(), 317, 1)
+    let sample_format = first_value(r, tags.view_of(), 339, 1)
+    let planar = first_value(r, tags.view_of(), 284, 1)
+    if planar != 1 && planar != 2 { return .Err(.UnsupportedPlanar) }
+
+    // Georeferencing: ModelTransformation (34264) wins, else
+    // ModelPixelScale (33550) + ModelTiepoint (33922).
+    let origin_x: f64 = 0.0
+    let origin_y: f64 = 0.0
+    let pixel_w: f64 = 1.0
+    let pixel_h: f64 = -1.0
+    let transform_tag = find(tags.view_of(), 34264)
+    if transform_tag is .Some(t) {
+        let m = tag_doubles(r, t)
+        if m.len() >= 16 {
+            pixel_w = m[0]
+            origin_x = m[3]
+            pixel_h = m[5]
+            origin_y = m[7]
+        }
+    } else {
+        let scale_tag = find(tags.view_of(), 33550)
+        if scale_tag is .Some(t) {
+            let s = tag_doubles(r, t)
+            if s.len() >= 2 {
+                pixel_w = s[0]
+                pixel_h = -s[1]
+            }
+        }
+        let tie_tag = find(tags.view_of(), 33922)
+        if tie_tag is .Some(t) {
+            let s = tag_doubles(r, t)
+            if s.len() >= 6 {
+                origin_x = s[3] - s[0] * pixel_w
+                origin_y = s[4] - s[1] * pixel_h
+            }
+        }
+    }
+
+    // EPSG from GeoKeyDirectory (34735): key 3072 projected, 2048 geographic.
+    let epsg: i32 = 0
+    let keys_tag = find(tags.view_of(), 34735)
+    if keys_tag is .Some(t) {
+        let keys = tag_values(r, t)
+        let i: u64 = 4
+        while i + 3 < keys.len() {
+            if keys[i] == 3072 || keys[i] == 2048 {
+                epsg = keys[i + 3].to_i32()
+            }
+            i += 4
+        }
+    }
+
+    // GDAL nodata (42113), ASCII.
+    let nodata: Option<f64> = .None
+    let nd_tag = find(tags.view_of(), 42113)
+    if nd_tag is .Some(t) {
+        let base = if t.count <= 4 { t.value_at } else { u32_at(r, t.value_at) }
+        let text: Vec<u8> = Vec.with_capacity(t.count)
+        for i in 0..t.count {
+            if base + i < r.bytes.len() && r.bytes[base + i] != 0 {
+                text.push(r.bytes[base + i])
+            }
+        }
+        let s = str.from_utf8(text) ?? ""
+        let parsed = std.num.parse_f64(s.trim()) ?? -999999.0
+        if parsed != -999999.0 { nodata = .Some(parsed) }
+    }
+
+    .Ok(Parsed {
+        reader: r
+        tags
+        meta: Meta {
+            width, height, bands, bits, compression, epsg,
+            origin_x, origin_y, pixel_w, pixel_h, nodata,
+        }
+        predictor
+        sample_format
+        planar
+    })
+}
+
+pub fn inspect(move bytes: Vec<u8>) -> Result<Meta, Error> {
+    let p = parse(move bytes)?
+    .Ok(p.meta)
+}
+
+priv fn decompress(chunk: [u8], compression: u64, expected: u64) -> Result<Vec<u8>, Error> {
+    if compression == 1 {
+        let out: Vec<u8> = Vec.with_capacity(chunk.len())
+        for i in 0..chunk.len() { out.push(chunk[i]) }
+        return .Ok(out)
+    }
+    if compression == 50000 {
+        let out = std.compress.zstd.decompress(chunk, expected + 1024) ?? return .Err(.DecompressFailed)
+        return .Ok(out)
+    }
+    if compression == 32946 || compression == 8 {
+        // TIFF deflate is zlib-wrapped; raw deflate starts after 2 bytes.
+        let out = std.compress.deflate.inflate(chunk, std.compress.deflate.Options.default())
+            ?? return .Err(.DecompressFailed)
+        return .Ok(out)
+    }
+    .Err(.UnsupportedCompression)
+}
+
+// Decode one sample at byte offset `at` inside a decompressed chunk.
+priv fn sample_at(
+    chunk: [u8], at: u64, bits: u64, sample_format: u64, le: bool,
+) -> f64 {
+    let nbytes = bits / 8
+    let bits_value: u64 = 0
+    if le {
+        for i in 0..nbytes {
+            if at + i < chunk.len() {
+                bits_value += chunk[at + i].to_u64() << (8 * i)
+            }
+        }
+    } else {
+        for i in 0..nbytes {
+            bits_value = bits_value * 256
+            if at + i < chunk.len() { bits_value += chunk[at + i].to_u64() }
+        }
+    }
+    if sample_format == 3 {
+        if bits == 32 {
+            return std.f32.from_bits(bits_value.to_u32()).to_f64()
+        }
+        return std.f64.from_bits(bits_value)
+    }
+    if sample_format == 2 {
+        // Sign-extend.
+        let sign_bit = 1u64 << (bits - 1)
+        if bits_value & sign_bit != 0 {
+            let magnitude = (1u64 << bits) - bits_value
+            return -magnitude.to_f64()
+        }
+        return bits_value.to_f64()
+    }
+    bits_value.to_f64()
+}
+
+/// Read one band (1-based) as a Capillary grid with validity.
+/// Nodata pixels become Validity.Nodata; everything else is Valid.
+pub fn read_band(move bytes: Vec<u8>, band: u64) -> Result<grid.Grid, Error> {
+    let p = parse(move bytes)?
+    let m = p.meta
+    if band < 1 || band > m.bands { return .Err(.MissingTag) }
+    if m.bits != 8 && m.bits != 16 && m.bits != 32 && m.bits != 64 {
+        return .Err(.UnsupportedSample)
+    }
+    if p.predictor != 1 && p.predictor != 2 && p.predictor != 3 {
+        return .Err(.UnsupportedPredictor)
+    }
+    let r = p.reader
+    let sample_bytes = m.bits / 8
+    let chunk_bands = if p.planar == 2 { 1 } else { m.bands }
+    let band_index = if p.planar == 2 { 0 } else { band - 1 }
+    let values: Vec<f64> = Vec.with_capacity(m.width * m.height)
+    for _i in 0..(m.width * m.height) { values.push(0.0) }
+
+    let tile_w = first_value(r, p.tags.view_of(), 322, 0)
+    let tile_h = first_value(r, p.tags.view_of(), 323, 0)
+    if tile_w > 0 && tile_h > 0 {
+        let offsets_tag = find(p.tags.view_of(), 324)
+        let counts_tag = find(p.tags.view_of(), 325)
+        if offsets_tag is .None || counts_tag is .None { return .Err(.MissingTag) }
+        let offsets = tag_values(r, offsets_tag ?? Tag { id: 0, typ: 4, count: 0, value_at: 0 })
+        let counts = tag_values(r, counts_tag ?? Tag { id: 0, typ: 4, count: 0, value_at: 0 })
+        let tiles_x = (m.width + tile_w - 1) / tile_w
+        let expected = tile_w * tile_h * chunk_bands * sample_bytes
+        let tiles_per_band = tiles_x * ((m.height + tile_h - 1) / tile_h)
+        let tile_base = if p.planar == 2 { (band - 1) * tiles_per_band } else { 0 }
+        for tt in 0..tiles_per_band {
+            let t = tile_base + tt
+            let tx = tt % tiles_x
+            let ty = tt / tiles_x
+            let start = offsets[t]
+            let len = if t < counts.len() { counts[t] } else { 0 }
+            if start + len > r.bytes.len() { return .Err(.Truncated) }
+            let raw = r.bytes.view_of()[start..(start + len)]
+            let chunk = decompress(raw, m.compression, expected)?
+            apply_predictor(mut chunk, tile_w, tile_h, chunk_bands, sample_bytes, p.predictor, r.le)
+            for row in 0..tile_h {
+                let y = ty * tile_h + row
+                if y >= m.height { continue }
+                for col in 0..tile_w {
+                    let x = tx * tile_w + col
+                    if x >= m.width { continue }
+                    let idx = (row * tile_w + col) * chunk_bands + band_index
+                    values[y * m.width + x] =
+                        sample_at(chunk.view_of(), idx * sample_bytes, m.bits, p.sample_format, r.le)
+                }
+            }
+        }
+    } else {
+        let rows_per_strip = first_value(r, p.tags.view_of(), 278, m.height)
+        let offsets_tag = find(p.tags.view_of(), 273)
+        let counts_tag = find(p.tags.view_of(), 279)
+        if offsets_tag is .None || counts_tag is .None { return .Err(.MissingTag) }
+        let offsets = tag_values(r, offsets_tag ?? Tag { id: 0, typ: 4, count: 0, value_at: 0 })
+        let counts = tag_values(r, counts_tag ?? Tag { id: 0, typ: 4, count: 0, value_at: 0 })
+        let strips_per_band = (m.height + rows_per_strip - 1) / rows_per_strip
+        let strip_base = if p.planar == 2 { (band - 1) * strips_per_band } else { 0 }
+        for ss in 0..strips_per_band {
+            let s = strip_base + ss
+            let y0 = ss * rows_per_strip
+            let rows = if y0 + rows_per_strip <= m.height { rows_per_strip } else { m.height - y0 }
+            let expected = m.width * rows * chunk_bands * sample_bytes
+            let start = offsets[s]
+            let len = if s < counts.len() { counts[s] } else { 0 }
+            if start + len > r.bytes.len() { return .Err(.Truncated) }
+            let raw = r.bytes.view_of()[start..(start + len)]
+            let chunk = decompress(raw, m.compression, expected)?
+            apply_predictor(mut chunk, m.width, rows, chunk_bands, sample_bytes, p.predictor, r.le)
+            for row in 0..rows {
+                for col in 0..m.width {
+                    let idx = (row * m.width + col) * chunk_bands + band_index
+                    values[(y0 + row) * m.width + col] =
+                        sample_at(chunk.view_of(), idx * sample_bytes, m.bits, p.sample_format, r.le)
+                }
+            }
+        }
+    }
+
+    let validity: Vec<array.Validity> = Vec.with_capacity(values.len())
+    for i in 0..values.len() {
+        let is_nodata = if m.nodata is .Some(nd) { values[i] == nd } else { false }
+        validity.push(if is_nodata { array.Validity.Nodata } else { array.Validity.Valid })
+    }
+
+    .Ok(grid.Grid {
+        width: m.width
+        height: m.height
+        epsg: m.epsg
+        transform: grid.Affine {
+            origin_x: m.origin_x
+            pixel_width: m.pixel_w
+            row_rotation: 0.0
+            origin_y: m.origin_y
+            col_rotation: 0.0
+            pixel_height: m.pixel_h
+        }
+        values
+        validity
+    })
+}
+
+// Predictor 2: each sample stores the difference from the sample
+// `bands` positions earlier in the same row. Predictor 3 is the
+// float variant operating on bytes with stride = sample size.
+priv fn apply_predictor(
+    mut chunk: Vec<u8>, width: u64, rows: u64, bands: u64,
+    sample_bytes: u64, predictor: u64, le: bool,
+) {
+    if predictor == 1 { return }
+    let row_bytes = width * bands * sample_bytes
+    if predictor == 2 {
+        let stride = bands * sample_bytes
+        for row in 0..rows {
+            let base = row * row_bytes
+            let i = base + stride
+            while i + sample_bytes <= base + row_bytes && i + sample_bytes <= chunk.len() {
+                // Add the previous sample, wrapping modulo 2^bits.
+                let carry: u64 = 0
+                if le {
+                    for b in 0..sample_bytes {
+                        let sum = chunk[i + b].to_u64() + chunk[i + b - stride].to_u64() + carry
+                        chunk[i + b] = (sum % 256).to_u8()
+                        carry = sum / 256
+                    }
+                } else {
+                    let b = sample_bytes
+                    while b > 0 {
+                        b -= 1
+                        let sum = chunk[i + b].to_u64() + chunk[i + b - stride].to_u64() + carry
+                        chunk[i + b] = (sum % 256).to_u8()
+                        carry = sum / 256
+                    }
+                }
+                i += sample_bytes
+            }
+        }
+    } else if predictor == 3 {
+        // Float predictor: byte planes (most significant first) are
+        // stored contiguously and differenced within each plane.
+        let samples = width * bands
+        for row in 0..rows {
+            let base = row * row_bytes
+            for k in 1..row_bytes {
+                let i = base + k
+                if i < chunk.len() {
+                    chunk[i] = ((chunk[i].to_u64() + chunk[i - 1].to_u64()) % 256).to_u8()
+                }
+            }
+            let tmp: Vec<u8> = Vec.with_capacity(row_bytes)
+            for k in 0..row_bytes {
+                if base + k < chunk.len() { tmp.push(chunk[base + k]) } else { tmp.push(0) }
+            }
+            for sidx in 0..samples {
+                for b in 0..sample_bytes {
+                    let plane = if le { sample_bytes - 1 - b } else { b }
+                    let src = plane * samples + sidx
+                    if base + sidx * sample_bytes + b < chunk.len() && src < tmp.len() {
+                        chunk[base + sidx * sample_bytes + b] = tmp[src]
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "rejects non-tiff bytes with a typed error" {
+    let bytes: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8]
+    let result = inspect(move bytes)
+    assert result.is_err()
+}

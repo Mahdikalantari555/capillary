@@ -103,7 +103,9 @@ One error enum per package, composed at boundaries. Stable codes
 (`capillary.grid.crs_mismatch`), messages, fix hints. Malformed input
 never traps; fuzz corpora guard every parser.
 
-> Temporary dependency note: geoio is currently consumed from the
-> `fix/geotiff-predictor2-multibyte` fork branch until
-> adonm/blood-geo#1 merges, because upstream Predictor 2 handling corrupts
-> uint16 Sentinel-2 pixels. Switch back to upstream main on merge.
+> Independence decision (2026-12-26): Capillary's core has no external
+> geospatial dependency. GeoTIFF reading is Capillary's own
+> (`pkg/geotiff`), after upstream geoio's Predictor 2 bug showed the risk
+> of building a foundational library on a young single-author stack.
+> blood-geo remains an ecosystem partner and optional adapter target,
+> not a foundation.
