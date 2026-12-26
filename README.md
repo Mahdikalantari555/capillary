@@ -21,11 +21,61 @@ agent-first systems language. It is designed so that an AI agent can write
 correct geospatial code on the first try, and so that a human can audit
 exactly what that code will read, compute and write before it runs.
 
-> Status: design phase. This repository contains the complete specification.
-> Implementation follows the milestones in [docs/ROADMAP.md](docs/ROADMAP.md).
-> A first data point already exists: [blood-ndvi-bench](https://github.com/Mahdikalantari555/blood-ndvi-bench),
-> NDVI over 2.16M Sentinel-2 pixels where Blood matched C and beat Rust and
-> NumPy in that kernel.
+> Status: v0.1.0 released. Independent core (own GeoTIFF reader/writer, no
+> GDAL/PROJ/GEOS dependency), 35 oracle-checked tests, CI on every push,
+> Linux binary on the [releases page](https://github.com/Mahdikalantari555/capillary/releases).
+> Honest benchmarks: [docs/BENCHMARK-2026-12-26.md](docs/BENCHMARK-2026-12-26.md).
+
+## Install and use
+
+### Python (no Blood needed)
+
+Install the Python wrapper straight from GitHub:
+
+```bash
+pip install "git+https://github.com/Mahdikalantari555/capillary.git#subdirectory=python"
+```
+
+Download the binary for your platform from the
+[releases page](https://github.com/Mahdikalantari555/capillary/releases)
+(Linux today; macOS when its runner completes; Blood itself does not support
+Windows yet), then either put `capillary` on your `PATH` or point
+`CAPILLARY_BIN` at it:
+
+```bash
+curl -L -o capillary https://github.com/Mahdikalantari555/capillary/releases/download/v0.1.0/capillary-linux-x86_64
+chmod +x capillary
+export CAPILLARY_BIN="$PWD/capillary"
+```
+
+```python
+import capillary
+
+capillary.info("nir08.tif")
+capillary.ndvi("nir08.tif", "red.tif")
+capillary.ndvi_zonal("nir08.tif", "red.tif", "zones.geojson")
+```
+
+Results are typed dataclasses; failures raise `capillary.CapillaryError`
+with Capillary's typed error message. Invalid pixels are never silent:
+statistics always report valid count, total, and valid fraction.
+
+### CLI binary
+
+```bash
+./capillary info scene.tif
+./capillary ndvi nir08.tif red.tif
+./capillary ndvi-zonal nir08.tif red.tif zones.geojson
+```
+
+JSON on stdout, one ~600 KB binary, no runtime dependencies.
+
+### Blood library
+
+Add the packages under `pkg/` to your Blood workspace and depend on the
+ones you need (`array`, `grid`, `geotiff`, `indices`, `rastervector`, `eo`,
+`crs`, `geom`, and the format packages). Pure packages also compile to
+WebAssembly.
 
 ## Why
 
