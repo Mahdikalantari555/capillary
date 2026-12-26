@@ -103,3 +103,19 @@ Parallel zonal (`bench-zonal-par`, 8 chunks, PoolTasks) measured
 788 ms vs 543 ms single-threaded on this 4-core VM: data
 generation and thread overhead dominate at this size. Parallelism
 is available but not yet a win here; recorded honestly.
+
+### Build profiles
+
+| Profile | Build time | Binary | Zonal kernel |
+|---|---|---|---|
+| --dev | 2.3 s | 2.1 MB | 54 ms |
+| --release | 11.4 s | 783 KB | 37 ms |
+| --release --opt s | 13.2 s | 595 KB | 35 ms |
+| --release --opt z | 10.7 s | 547 KB | 40 ms |
+| --release --lto full | 26.6 s | 760 KB | 35 ms |
+
+Distribution choice: `--opt s` (595 KB, no kernel loss).
+Upstream Blood receipts show the same pattern: incremental
+check is the headline (0.2 s one-line edit at 3.6M LOC),
+warm object cache cuts builds ~10x, while full release codegen
+still lags Cargo at very large scale.
