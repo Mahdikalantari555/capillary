@@ -12,8 +12,18 @@ pub fn zonal_stats(g: grid.Grid, ring: [geom.Point]) -> Option<array.Stats> {
     let bounds = bb ?? geom.BBox { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
     let values: Vec<f64> = Vec.with_capacity(1024)
     let validity: Vec<array.Validity> = Vec.with_capacity(1024)
-    for row in 0..g.height {
-        for col in 0..g.width {
+    // Restrict scan to the polygon bbox pixel range.
+    let t = g.transform
+    let col0 = ((bounds.min_x - t.origin_x) / t.pixel_width).floor()
+    let col1 = ((bounds.max_x - t.origin_x) / t.pixel_width).ceil()
+    let row0 = ((bounds.max_y - t.origin_y) / t.pixel_height).floor()
+    let row1 = ((bounds.min_y - t.origin_y) / t.pixel_height).ceil()
+    let c_start = if col0 < 0.0 { 0 } else { col0.to_u64() }
+    let c_end = if col1 > g.width.to_f64() { g.width } else { col1.to_u64() }
+    let r_start = if row0 < 0.0 { 0 } else { row0.to_u64() }
+    let r_end = if row1 > g.height.to_f64() { g.height } else { row1.to_u64() }
+    for row in r_start..r_end {
+        for col in c_start..c_end {
             let centre = grid.pixel_center(g.transform, col, row)
             if centre.x < bounds.min_x || centre.x > bounds.max_x { continue }
             if centre.y < bounds.min_y || centre.y > bounds.max_y { continue }

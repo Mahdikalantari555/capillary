@@ -69,8 +69,67 @@ pub fn main() fails { std.sys.IoError } {
                 std.sys.Fs.write(args[3], bytes)?
                 std.sys.Stdio.write_out("{\"written\":\"${args[3]}\"}\n")?
             }
+        } else if cmd == "bench-zonal" {
+            let size: u64 = 2000
+            let values: Vec<f64> = Vec.with_capacity(size * size)
+            let validity: Vec<array.Validity> = Vec.with_capacity(size * size)
+            for i in 0..(size * size) {
+                values.push((i % 1000).to_f64() / 1000.0)
+                validity.push(.Valid)
+            }
+            let g = grid.Grid {
+                width: size, height: size, epsg: 32639,
+                transform: grid.Affine {
+                    origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+                    origin_y: 20000.0, col_rotation: 0.0, pixel_height: -10.0,
+                },
+                values, validity
+            }
+            let total: f64 = 0.0
+            for k in 0..500 {
+                let x0 = (k % 25).to_f64() * 800.0
+                let y0 = (k / 25).to_f64() * 1000.0
+                let ring: Vec<geom.Point> = [
+                    geom.Point { x: x0, y: y0 },
+                    geom.Point { x: x0 + 400.0, y: y0 },
+                    geom.Point { x: x0 + 400.0, y: y0 + 400.0 },
+                    geom.Point { x: x0, y: y0 + 400.0 },
+                ]
+                let s = rastervector.zonal_stats(g, ring.view_of())
+                if s is .Some(st) { total += st.mean }
+            }
+            std.sys.Stdio.write_out("{\"bench\":\"zonal\",\"polygons\":500,\"checksum\":${total}}\n")?
+        } else if cmd == "bench-temporal" {
+            let size: u64 = 1000
+            let stack: Vec<grid.Grid> = Vec.with_capacity(20)
+            for t in 0..20 {
+                let values: Vec<f64> = Vec.with_capacity(size * size)
+                let validity: Vec<array.Validity> = Vec.with_capacity(size * size)
+                for i in 0..(size * size) {
+                    values.push(((i + t * 7) % 1000).to_f64() / 1000.0)
+                    validity.push(.Valid)
+                }
+                stack.push(grid.Grid {
+                    width: size, height: size, epsg: 32639,
+                    transform: grid.Affine {
+                        origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+                        origin_y: 10000.0, col_rotation: 0.0, pixel_height: -10.0,
+                    },
+                    values, validity
+                })
+            }
+            let mean = kernels.temporal_mean(stack.view_of())
+            if mean is .Some(g) {
+                let s = g.stats()
+                if s is .Some(st) {
+                    std.sys.Stdio.write_out("{\"bench\":\"temporal\",\"mean\":${st.mean}}\n")?
+                }
+            }
         } else {
             std.sys.Stdio.write_out("capillary 0.1.0\nusage: capillary info <file.tif> | capillary ndvi <nir.tif> <red.tif>\n")?
         }
     }
 }
+
+// Benchmark entry points (synthetic, deterministic):
+// capillary bench-zonal | bench-temporal | bench-resample

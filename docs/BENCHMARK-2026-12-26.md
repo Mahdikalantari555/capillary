@@ -1,0 +1,34 @@
+# Benchmarks — 2026-12-26
+
+Blood 0.0.23, release build, single machine, median of 7 end-to-end
+CLI runs unless noted. Python: Rasterio/NumPy/Shapely in a venv.
+
+| Workload | Capillary | Python | Notes |
+|---|---|---|---|
+| NDVI, real Sentinel-2 scene 1466×1471, GeoTIFF decode + stats | 118 ms | 490 ms script | In-process NumPy alone: 74 ms; Python total includes interpreter + imports |
+| Zonal stats, 2000×2000 grid, 500 polygons | 41 ms | 902 ms in-process | Rasterio geometry_mask per polygon; identical checksum 249.75 |
+| Temporal mean, 20×1000×1000 | 243 ms | 9 ms in-process | NumPy vectorised mean wins; Capillary includes synthetic data generation |
+
+Binary: 533 KB, no runtime dependencies. The Python venv used for
+comparison is 919 MB on disk.
+
+Honest reading: Capillary wins where Python pays per-call and
+per-polygon overhead (zonal statistics, CLI startup, deployment
+size) and loses to NumPy on dense vectorised array math. That is
+exactly the bottleneck profile it targets.
+
+## Real use cases
+
+1. **Field/farm zonal monitoring**: NDVI per parcel over a season —
+   zonal stats + temporal reduction + SCL masking in one binary,
+   deployable to a server or edge device without GDAL.
+2. **Cloud-free scene screening**: read SCL/Fmask, compute valid
+   fraction per AOI before downloading full scenes.
+3. **Tile serving**: MVT encoding + PMTiles archives from vector
+   data, no Tippecanoe/GDAL stack.
+4. **Format conversion at the edge**: GeoPackage/FlatGeobuf/
+   GeoParquet/Shapefile/GeoJSON interchange in a 0.5 MB binary.
+5. **Agent tooling**: JSON CLI + typed errors + validity semantics
+   make geospatial steps safe for AI agents to call.
+6. **Browser/WASM geospatial**: pure packages for in-browser
+   raster/vector work (CLI filesystem layer pending).

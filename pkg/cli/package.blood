@@ -11,5 +11,18 @@ Package {
         Dep { name: "crs" }
         Dep { name: "geom" }
         Dep { name: "rastervector" }
+        Dep { name: "geoparquet" }
+        Dep { name: "flatgeobuf" }
+        Dep { name: "geopackage" }
+        Dep { name: "pmtiles" }
+        Dep { name: "wkb" }
+        Dep { name: "exec" }
+        Dep { name: "shapefile" }
+        Dep { name: "stac" }
+        Dep { name: "tiles" }
+        Dep { name: "warp" }
+        Dep { name: "index" }
+        Dep { name: "geojson" }
+        Dep { name: "kernels" }
     ]
 }
