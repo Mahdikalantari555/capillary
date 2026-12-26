@@ -69,6 +69,28 @@ pub fn main() fails { std.sys.IoError } {
                 std.sys.Fs.write(args[3], bytes)?
                 std.sys.Stdio.write_out("{\"written\":\"${args[3]}\"}\n")?
             }
+        } else if cmd == "ndvi-zonal" && args.len() > 3 {
+            // Full EO pipeline in one binary: decode two GeoTIFF bands,
+            // compute NDVI with validity, zonal stats per GeoJSON ring.
+            let nir_grid = read_grid(args[1])?
+            let red_grid = read_grid(args[2])?
+            let nir = indices.Band { name: "B08", wavelength_nm: 842.0, grid: nir_grid }
+            let red = indices.Band { name: "B04", wavelength_nm: 665.0, grid: red_grid }
+            let out = indices.ndvi(nir, red)
+            if out is .Some(g) {
+                let text_bytes = std.sys.Fs.read(args[3])?
+                let text = str.from_utf8(text_bytes) ?? ""
+                let rings = geojson.parse_rings(text)
+                let total: f64 = 0.0
+                let zones: u64 = 0
+                for i in 0..rings.len() {
+                    let s = rastervector.zonal_stats(g, rings[i].view_of())
+                    if s is .Some(st) { total += st.mean; zones += 1 }
+                }
+                std.sys.Stdio.write_out("{\"pipeline\":\"ndvi-zonal\",\"zones\":${zones},\"checksum\":${total}}\n")?
+            } else {
+                std.sys.Stdio.write_out("{\"error\":\"capillary.indices.incompatible_bands_or_grids\"}\n")?
+            }
         } else if cmd == "bench-zonal" || cmd == "bench-zonal-heavy" {
             let size: u64 = if cmd == "bench-zonal-heavy" { 8000 } else { 2000 }
             let values: Vec<f64> = Vec.with_capacity(size * size)

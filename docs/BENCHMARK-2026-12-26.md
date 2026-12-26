@@ -67,3 +67,18 @@ Remaining gap is compiler/codegen maturity, not algorithm choice.
 Next: deterministic parallel chunking, f32 fast paths, and a full
 pipeline benchmark (decode + mask + index + zonal + write) where
 single-binary deployment is the differentiator.
+
+### Full pipeline: NDVI + zonal on a real Sentinel-2 scene
+
+`capillary ndvi-zonal nir08.tif red.tif zones.geojson` — decode two
+GeoTIFF bands, NDVI with validity, zonal mean for 500 random zones,
+one binary, JSON out. Python equivalent: Rasterio + NumPy +
+geometry_mask per zone.
+
+| | Capillary | Python |
+|---|---|---|
+| End-to-end | 186 ms | 1065 ms |
+| Checksum | 254.7813285726142 | 254.78132857261502 |
+
+This is the presentation workload: a complete EO pipeline with no
+GDAL/Python environment, ~5.7× faster end-to-end here.
