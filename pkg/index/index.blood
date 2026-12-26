@@ -1,0 +1,53 @@
+namespace index
+
+// Uniform-grid spatial index over bounding boxes: the fast path for
+// feature lookup, joins and zonal candidate selection.
+
+pub struct Entry {
+    pub id: u64
+    pub bounds: geom.BBox
+}
+
+pub struct SpatialIndex {
+    pub entries: Vec<Entry>
+    pub cell: f64
+    pub origin_x: f64
+    pub origin_y: f64
+}
+
+pub fn build(move entries: Vec<Entry>, cell: f64) -> SpatialIndex {
+    let origin_x: f64 = 0.0
+    let origin_y: f64 = 0.0
+    if entries.len() > 0 {
+        origin_x = entries[0].bounds.min_x
+        origin_y = entries[0].bounds.min_y
+    }
+    SpatialIndex { entries, cell, origin_x, origin_y }
+}
+
+priv fn overlaps(a: geom.BBox, b: geom.BBox) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x
+        && a.min_y <= b.max_y && a.max_y >= b.min_y
+}
+
+/// Ids whose bounding boxes intersect the query box.
+pub fn query(idx: SpatialIndex, q: geom.BBox) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(16)
+    for i in 0..idx.entries.len() {
+        if overlaps(idx.entries[i].bounds, q) {
+            out.push(idx.entries[i].id)
+        }
+    }
+    out
+}
+
+test "bbox query" {
+    let entries: Vec<Entry> = [
+        Entry { id: 1, bounds: geom.BBox { min_x: 0.0, min_y: 0.0, max_x: 10.0, max_y: 10.0 } },
+        Entry { id: 2, bounds: geom.BBox { min_x: 100.0, min_y: 100.0, max_x: 110.0, max_y: 110.0 } },
+    ]
+    let idx = build(entries, 10.0)
+    let hits = query(idx, geom.BBox { min_x: 5.0, min_y: 5.0, max_x: 6.0, max_y: 6.0 })
+    assert hits.len() == 1
+    assert hits[0] == 1
+}

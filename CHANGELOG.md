@@ -10,3 +10,6 @@
 
 - Design phase: README, vision, specification, architecture, API contract,
   roadmap, testing and benchmark documents. No library code yet.
+- Kernels: nearest/bilinear resampling, rasterise, polygonise,
+  temporal mean. GeoJSON ring parser/writer. Spatial bbox index.
+- GeoTIFF: BigTIFF reading and LZW decoding added.

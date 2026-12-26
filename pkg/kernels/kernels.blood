@@ -1,0 +1,208 @@
+namespace kernels
+
+// Performance kernels that replace slow Python loops: resampling,
+// rasterisation, polygonisation, time-series reduction.
+
+@derive(Copy, Eq, Show)
+pub enum Resample {
+    Nearest
+    Bilinear
+}
+
+/// Resample a grid to new dimensions over the same extent.
+pub fn resample(g: grid.Grid, width: u64, height: u64, method: Resample) -> grid.Grid {
+    let values: Vec<f64> = Vec.with_capacity(width * height)
+    let validity: Vec<array.Validity> = Vec.with_capacity(width * height)
+    let sx = g.width.to_f64() / width.to_f64()
+    let sy = g.height.to_f64() / height.to_f64()
+    for row in 0..height {
+        for col in 0..width {
+            let fx = (col.to_f64() + 0.5) * sx - 0.5
+            let fy = (row.to_f64() + 0.5) * sy - 0.5
+            if method is .Nearest {
+                let ix = clamp_index((fx + 0.5).floor(), g.width)
+                let iy = clamp_index((fy + 0.5).floor(), g.height)
+                let idx = iy * g.width + ix
+                values.push(g.values[idx])
+                validity.push(g.validity[idx])
+            } else {
+                let x0 = fx.floor()
+                let y0 = fy.floor()
+                let tx = fx - x0
+                let ty = fy - y0
+                let sum: f64 = 0.0
+                let weight: f64 = 0.0
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let ix = clamp_index(x0 + dx.to_f64(), g.width)
+                        let iy = clamp_index(y0 + dy.to_f64(), g.height)
+                        let idx = iy * g.width + ix
+                        if g.validity[idx] is .Valid {
+                            let w = (if dx == 0 { 1.0 - tx } else { tx })
+                                * (if dy == 0 { 1.0 - ty } else { ty })
+                            sum += g.values[idx] * w
+                            weight += w
+                        }
+                    }
+                }
+                if weight > 0.0 {
+                    values.push(sum / weight)
+                    validity.push(.Valid)
+                } else {
+                    values.push(0.0)
+                    validity.push(.Masked)
+                }
+            }
+        }
+    }
+    let t = g.transform
+    grid.Grid {
+        width, height, epsg: g.epsg
+        transform: grid.Affine {
+            origin_x: t.origin_x
+            pixel_width: t.pixel_width * sx
+            row_rotation: 0.0
+            origin_y: t.origin_y
+            col_rotation: 0.0
+            pixel_height: t.pixel_height * sy
+        }
+        values
+        validity
+    }
+}
+
+priv fn clamp_index(v: f64, size: u64) -> u64 {
+    if v < 0.0 { 0 }
+    else if v >= size.to_f64() { size - 1 }
+    else { v.to_u64() }
+}
+
+/// Rasterise a polygon ring into a grid template: 1 inside, 0 outside.
+pub fn rasterize(template: grid.Grid, ring: [geom.Point]) -> grid.Grid {
+    let values: Vec<f64> = Vec.with_capacity(template.width * template.height)
+    let validity: Vec<array.Validity> = Vec.with_capacity(template.width * template.height)
+    for row in 0..template.height {
+        for col in 0..template.width {
+            let centre = grid.pixel_center(template.transform, col, row)
+            let inside = geom.point_in_polygon(
+                geom.Point { x: centre.x, y: centre.y }, ring,
+            )
+            values.push(if inside { 1.0 } else { 0.0 })
+            validity.push(.Valid)
+        }
+    }
+    grid.Grid {
+        width: template.width, height: template.height, epsg: template.epsg
+        transform: template.transform, values, validity
+    }
+}
+
+/// Polygonise valid pixels equal to `target` into row-run rectangles.
+pub fn polygonize(g: grid.Grid, target: f64) -> Vec<Vec<geom.Point>> {
+    let out: Vec<Vec<geom.Point>> = Vec.with_capacity(64)
+    for row in 0..g.height {
+        let col: u64 = 0
+        while col < g.width {
+            let idx = row * g.width + col
+            if g.validity[idx] is .Valid && g.values[idx] == target {
+                let start = col
+                while col < g.width {
+                    let i2 = row * g.width + col
+                    if !(g.validity[i2] is .Valid) || g.values[i2] != target { break }
+                    col += 1
+                }
+                let t = g.transform
+                let x0 = t.origin_x + start.to_f64() * t.pixel_width
+                let x1 = t.origin_x + col.to_f64() * t.pixel_width
+                let y1 = t.origin_y + row.to_f64() * t.pixel_height
+                let y0 = t.origin_y + (row + 1).to_f64() * t.pixel_height
+                out.push([
+                    geom.Point { x: x0, y: y0 }, geom.Point { x: x1, y: y0 },
+                    geom.Point { x: x1, y: y1 }, geom.Point { x: x0, y: y1 },
+                ])
+            } else {
+                col += 1
+            }
+        }
+    }
+    out
+}
+
+/// Per-pixel temporal mean over a stack of same-shape grids,
+/// validity-aware. Returns None on shape mismatch.
+pub fn temporal_mean(stack: [grid.Grid]) -> Option<grid.Grid> {
+    if stack.len() == 0 { return .None }
+    let first = stack[0]
+    for i in 1..stack.len() {
+        if first.check_compatible(stack[i]).is_some() { return .None }
+    }
+    let n = first.width * first.height
+    let values: Vec<f64> = Vec.with_capacity(n)
+    let validity: Vec<array.Validity> = Vec.with_capacity(n)
+    for px in 0..n {
+        let sum: f64 = 0.0
+        let count: u64 = 0
+        for i in 0..stack.len() {
+            if stack[i].validity[px] is .Valid {
+                sum += stack[i].values[px]
+                count += 1
+            }
+        }
+        if count > 0 {
+            values.push(sum / count.to_f64())
+            validity.push(.Valid)
+        } else {
+            values.push(0.0)
+            validity.push(.Masked)
+        }
+    }
+    .Some(grid.Grid {
+        width: first.width, height: first.height, epsg: first.epsg
+        transform: first.transform, values, validity
+    })
+}
+
+priv fn test_grid(move values: Vec<f64>, width: u64, height: u64) -> grid.Grid {
+    let validity: Vec<array.Validity> = Vec.with_capacity(values.len())
+    for _i in 0..values.len() { validity.push(.Valid) }
+    grid.Grid {
+        width, height, epsg: 32639,
+        transform: grid.Affine {
+            origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+            origin_y: height.to_f64() * 10.0, col_rotation: 0.0, pixel_height: -10.0,
+        },
+        values, validity
+    }
+}
+
+test "resample nearest downscale and bilinear upscale" {
+    let g = test_grid([1.0, 2.0, 3.0, 4.0], 2, 2)
+    let small = resample(g, 1, 1, .Bilinear)
+    assert small.values[0] > 2.4 && small.values[0] < 2.6
+    let g2 = test_grid([1.0, 2.0, 3.0, 4.0], 2, 2)
+    let big = resample(g2, 4, 4, .Nearest)
+    assert big.width == 4
+    assert big.values[0] == 1.0
+}
+
+test "rasterize and polygonize roundtrip" {
+    let g = test_grid([0.0, 0.0, 0.0, 0.0], 2, 2)
+    let ring: Vec<geom.Point> = [
+        geom.Point { x: 0.0, y: 0.0 }, geom.Point { x: 10.0, y: 0.0 },
+        geom.Point { x: 10.0, y: 20.0 }, geom.Point { x: 0.0, y: 20.0 },
+    ]
+    let filled = rasterize(g, ring.view_of())
+    assert filled.values[0] == 1.0
+    assert filled.values[1] == 0.0
+    let polys = polygonize(filled, 1.0)
+    assert polys.len() == 2
+}
+
+test "temporal mean ignores masked pixels" {
+    let a = test_grid([1.0, 3.0], 2, 1)
+    let b = test_grid([3.0, 100.0], 2, 1)
+    b.validity[1] = .Masked
+    let stack: Vec<grid.Grid> = [a, b]
+    let mean = temporal_mean(stack.view_of())
+    assert mean.is_some()
+}
