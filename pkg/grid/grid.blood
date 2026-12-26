@@ -1,0 +1,95 @@
+namespace grid
+
+/// GDAL-style affine geotransform. North-up rasters have negative
+/// pixel_height and zero rotations.
+@derive(Copy, Show)
+pub struct Affine {
+    pub origin_x: f64
+    pub pixel_width: f64
+    pub row_rotation: f64
+    pub origin_y: f64
+    pub col_rotation: f64
+    pub pixel_height: f64
+}
+
+@derive(Copy, Show)
+pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+pub fn pixel_center(a: Affine, col: u64, row: u64) -> Point {
+    let c = col.to_f64() + 0.5
+    let r = row.to_f64() + 0.5
+    Point {
+        x: a.origin_x + c * a.pixel_width + r * a.row_rotation
+        y: a.origin_y + c * a.col_rotation + r * a.pixel_height
+    }
+}
+
+/// A 2-D raster grid with CRS, geotransform and per-pixel validity.
+/// CRS is an EPSG code; 0 means unknown and must be set before any
+/// operation that combines grids.
+pub struct Grid {
+    pub width: u64
+    pub height: u64
+    pub epsg: i32
+    pub transform: Affine
+    pub values: Vec<f64>
+    pub validity: Vec<array.Validity>
+}
+
+@derive(Copy, Eq, Show)
+pub enum GridError {
+    ShapeMismatch
+    CrsMismatch
+    UnknownCrs
+}
+
+pub fn Grid.stats(r#self: Grid) -> Option<array.Stats> {
+    array.stats(self.values.view_of(), self.validity.view_of())
+}
+
+/// Two grids may be combined only when shape and CRS agree.
+pub fn Grid.check_compatible(r#self: Grid, other: Grid) -> Option<GridError> {
+        if self.width != other.width || self.height != other.height {
+            return .Some(.ShapeMismatch)
+        }
+        if self.epsg == 0 || other.epsg == 0 {
+            return .Some(.UnknownCrs)
+        }
+        if self.epsg != other.epsg {
+            return .Some(.CrsMismatch)
+        }
+    .None
+}
+
+test "pixel center of north-up grid" {
+    let a = Affine {
+        origin_x: 500000.0, pixel_width: 10.0, row_rotation: 0.0,
+        origin_y: 3500000.0, col_rotation: 0.0, pixel_height: -10.0,
+    }
+    let p = pixel_center(a, 2, 3)
+    assert p.x == 500025.0
+    assert p.y == 3499965.0
+}
+
+test "crs mismatch is caught before combining grids" {
+    let a = Affine {
+        origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+        origin_y: 0.0, col_rotation: 0.0, pixel_height: -10.0,
+    }
+    let g1 = Grid {
+        width: 2, height: 2, epsg: 32639, transform: a,
+        values: [1.0, 2.0, 3.0, 4.0],
+        validity: [.Valid, .Valid, .Valid, .Valid],
+    }
+    let g2 = Grid {
+        width: 2, height: 2, epsg: 4326, transform: a,
+        values: [1.0, 2.0, 3.0, 4.0],
+        validity: [.Valid, .Valid, .Valid, .Valid],
+    }
+    let err = g1.check_compatible(g2)
+    assert err.is_some()
+    assert (err ?? .ShapeMismatch) is .CrsMismatch
+}

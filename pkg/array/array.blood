@@ -1,0 +1,106 @@
+namespace array
+
+/// Per-pixel validity. Invalid pixels are explicit values with reasons,
+/// never silent zeros or NaNs.
+@derive(Copy, Eq, Show)
+pub enum Validity {
+    Valid
+    Nodata
+    Masked
+    OutOfDomain
+}
+
+@derive(Copy, Show)
+pub struct Stats {
+    pub mean: f64
+    pub min: f64
+    pub max: f64
+    pub valid: u64
+    pub total: u64
+}
+
+pub fn Stats.valid_fraction(r#self: Stats) -> f64 {
+    if self.total == 0 { 0.0 } else { self.valid.to_f64() / self.total.to_f64() }
+}
+
+/// Statistics over valid pixels only. Returns None when no pixel is valid,
+/// so an all-cloud scene can never masquerade as a numeric result.
+pub fn stats(values: [f64], validity: [Validity]) -> Option<Stats> {
+    let total = values.len()
+    let valid: u64 = 0
+    let sum: f64 = 0.0
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    for i in 0..total {
+        let ok = i < validity.len() && validity[i] is .Valid
+        if ok {
+            let v = values[i]
+            if valid == 0 || v < min { min = v }
+            if valid == 0 || v > max { max = v }
+            sum += v
+            valid += 1
+        }
+    }
+    if valid == 0 { return .None }
+    .Some(Stats { mean: sum / valid.to_f64(), min, max, valid, total })
+}
+
+/// Normalised difference (a - b) / (a + b) with validity propagation.
+/// Zero denominators become OutOfDomain, invalid inputs stay invalid.
+pub fn normalised_difference(
+    a: [f64],
+    a_validity: [Validity],
+    b: [f64],
+    b_validity: [Validity],
+) -> (Vec<f64>, Vec<Validity>) {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    let validity: Vec<Validity> = Vec.with_capacity(n)
+    for i in 0..n {
+        let av = if i < a_validity.len() { a_validity[i] } else { Validity.Nodata }
+        let bv = if i < b_validity.len() { b_validity[i] } else { Validity.Nodata }
+        if !(av is .Valid) {
+            out.push(0.0)
+            validity.push(av)
+        } else if !(bv is .Valid) {
+            out.push(0.0)
+            validity.push(bv)
+        } else if a[i] + b[i] == 0.0 {
+            out.push(0.0)
+            validity.push(.OutOfDomain)
+        } else {
+            out.push((a[i] - b[i]) / (a[i] + b[i]))
+            validity.push(.Valid)
+        }
+    }
+    (out, validity)
+}
+
+test "stats ignores invalid pixels and reports counts" {
+    let values: Vec<f64> = [1.0, 100.0, 3.0]
+    let validity: Vec<Validity> = [.Valid, .Masked, .Valid]
+    let s = stats(values.view_of(), validity.view_of())
+    assert s.is_some()
+    let st = s ?? Stats { mean: 0.0, min: 0.0, max: 0.0, valid: 0, total: 0 }
+    assert st.mean == 2.0
+    assert st.valid == 2
+    assert st.total == 3
+}
+
+test "stats over no valid pixels is None, not NaN" {
+    let values: Vec<f64> = [0.0, 0.0]
+    let validity: Vec<Validity> = [.Masked, .Nodata]
+    assert stats(values.view_of(), validity.view_of()).is_none()
+}
+
+test "normalised difference propagates validity" {
+    let a: Vec<f64> = [0.5, 0.5, 0.0]
+    let b: Vec<f64> = [0.1, 0.1, 0.0]
+    let va: Vec<Validity> = [.Valid, .Masked, .Valid]
+    let vb: Vec<Validity> = [.Valid, .Valid, .Valid]
+    let (out, validity) = normalised_difference(a.view_of(), va.view_of(), b.view_of(), vb.view_of())
+    assert validity[0] is .Valid
+    assert validity[1] is .Masked
+    assert validity[2] is .OutOfDomain
+    assert out[0] > 0.66 && out[0] < 0.67
+}

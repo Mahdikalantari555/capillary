@@ -102,3 +102,8 @@ zero, NaN or dropped feature.
 One error enum per package, composed at boundaries. Stable codes
 (`capillary.grid.crs_mismatch`), messages, fix hints. Malformed input
 never traps; fuzz corpora guard every parser.
+
+> Temporary dependency note: geoio is currently consumed from the
+> `fix/geotiff-predictor2-multibyte` fork branch until
+> adonm/blood-geo#1 merges, because upstream Predictor 2 handling corrupts
+> uint16 Sentinel-2 pixels. Switch back to upstream main on merge.

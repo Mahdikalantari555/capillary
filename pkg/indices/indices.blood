@@ -1,0 +1,57 @@
+namespace indices
+
+/// A spectral band with identity. Wavelength is what index validation
+/// checks, so B4/B8 mix-ups become typed errors instead of wrong numbers.
+pub struct Band {
+    pub name: str
+    pub wavelength_nm: f64
+    pub grid: grid.Grid
+}
+
+@derive(Copy, Eq, Show)
+pub enum IndexError {
+    WrongBand
+    IncompatibleGrids
+}
+
+/// NDVI requires a near-infrared band (700-1000 nm) and a red band
+/// (600-700 nm). Anything else is rejected before computation.
+pub fn ndvi(nir: Band, red: Band) -> Option<grid.Grid> {
+    if nir.wavelength_nm < 700.0 || nir.wavelength_nm > 1000.0 { return .None }
+    if red.wavelength_nm < 600.0 || red.wavelength_nm > 700.0 { return .None }
+    if nir.grid.check_compatible(red.grid).is_some() { return .None }
+    let (values, validity) = array.normalised_difference(
+        nir.grid.values.view_of(), nir.grid.validity.view_of(),
+        red.grid.values.view_of(), red.grid.validity.view_of(),
+    )
+    .Some(grid.Grid {
+        width: nir.grid.width
+        height: nir.grid.height
+        epsg: nir.grid.epsg
+        transform: nir.grid.transform
+        values
+        validity
+    })
+}
+
+priv fn test_grid(move values: Vec<f64>) -> grid.Grid {
+    grid.Grid {
+        width: 2, height: 1, epsg: 32639,
+        transform: grid.Affine {
+            origin_x: 0.0, pixel_width: 10.0, row_rotation: 0.0,
+            origin_y: 0.0, col_rotation: 0.0, pixel_height: -10.0,
+        },
+        values,
+        validity: [.Valid, .Valid],
+    }
+}
+
+test "ndvi computes and validates bands" {
+    let nir = Band { name: "B08", wavelength_nm: 842.0, grid: test_grid([0.5, 0.4]) }
+    let red = Band { name: "B04", wavelength_nm: 665.0, grid: test_grid([0.1, 0.2]) }
+    let out = ndvi(nir, red)
+    assert out.is_some()
+    let blue = Band { name: "B02", wavelength_nm: 490.0, grid: test_grid([0.1, 0.2]) }
+    let nir2 = Band { name: "B08", wavelength_nm: 842.0, grid: test_grid([0.5, 0.4]) }
+    assert ndvi(nir2, blue).is_none()
+}

@@ -1,0 +1,52 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bsqlite"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:4075b713203aec2f36d0313fe8a335ba8d6973f8a2fa26412854b11e6e87e520"
+      path: "pkg/bsqlite"
+      caps: [.Clock, .Fs, .Stdio]
+    }
+    LockedDep {
+      name: "geo"
+      url: "https://github.com/Mahdikalantari555/blood-geo.git"
+      version: "0.1.0"
+      commit: "5d7b3461abc93b2425e4f42f933932a9d23bcbc0"
+      hash: "blake3:4be97d1671b84f16c8af99b3b9ca5a1c0c3f9cbe47f3971335e730f25f7a6cc9"
+      path: "pkg/geo"
+    }
+    LockedDep {
+      name: "geoio"
+      url: "https://github.com/Mahdikalantari555/blood-geo.git"
+      version: "0.1.0"
+      ref: "refs/heads/fix/geotiff-predictor2-multibyte"
+      commit: "5d7b3461abc93b2425e4f42f933932a9d23bcbc0"
+      hash: "blake3:1cea84f72a1f44f9e579e5639ce9b2b04270833d2467f17004ca9c0da0746ac4"
+      path: "pkg/geoio"
+      deps: ["bsqlite", "geo", "s3fifo", "xml"]
+      caps: [.Clock, .Fs, .Scheduler, .Stdio]
+    }
+    LockedDep {
+      name: "s3fifo"
+      url: "https://github.com/adonm/blood-data.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.1"
+      commit: "b3459449b8f8fe22447844d68751a5091812fc41"
+      hash: "blake3:f5597dcc0d8d1c622ffb8277e9270509c214abda263d99e197c353eea16e283b"
+      path: "pkg/s3fifo"
+      caps: [.Clock, .Scheduler]
+    }
+    LockedDep {
+      name: "xml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:ca2dd77929802bd272f4bb002db52121cb9a962fe95f6949831f1b8f889f070e"
+      path: "pkg/xml"
+    }
+  ]
+}

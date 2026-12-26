@@ -1,0 +1,13 @@
+Package {
+    name: "cli"
+    version: "0.1.0"
+    entry: "cli.main"
+    caps: [.Clock, .Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "array" }
+        Dep { name: "grid" }
+        Dep { name: "indices" }
+        Dep { name: "geoio", source: .Git { url: "https://github.com/Mahdikalantari555/blood-geo.git", branch: "fix/geotiff-predictor2-multibyte", path: "pkg/geoio" }, caps: [.Clock, .Fs, .Stdio, .Scheduler] }
+        Dep { name: "s3fifo", source: .Git { url: "https://github.com/adonm/blood-data.git", tag: "v0.1.1", path: "pkg/s3fifo" }, caps: [.Clock, .Scheduler] }
+    ]
+}

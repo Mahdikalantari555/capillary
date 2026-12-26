@@ -1,0 +1,4 @@
+.blood/
+*.exe
+/capillary
+tests/fixtures/**/*.tif.tmp
