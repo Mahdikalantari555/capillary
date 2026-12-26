@@ -1,0 +1,32 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            asset: capillary-linux-x86_64
+          - os: macos-14
+            asset: capillary-macos-arm64
+          - os: windows-2022
+            asset: capillary-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        shell: bash
+        run: curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+      - name: Build
+        shell: bash
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test
+          blood build cli.main --release --opt s -o ${{ matrix.asset }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}
