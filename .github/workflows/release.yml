@@ -2,16 +2,18 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
             asset: capillary-linux-x86_64
-          - os: macos-14
+          - os: macos-latest
             asset: capillary-macos-arm64
           - os: windows-2022
             asset: capillary-windows-x86_64.exe
@@ -20,7 +22,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         shell: bash
-        run: curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+        run: |
+          if command -v curl >/dev/null; then
+            curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+          else
+            powershell -c "irm https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.ps1 | iex" || true
+          fi
       - name: Build
         shell: bash
         run: |
@@ -29,4 +36,5 @@ jobs:
           blood build cli.main --release --opt s -o ${{ matrix.asset }}
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v0.1.0
           files: ${{ matrix.asset }}
