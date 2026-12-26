@@ -1,0 +1,9 @@
+# Capillary
+
+Gridded Earth-observation data in Blood: typed arrays and grids with named
+dimensions, CRS, band semantics and explicit validity; GeoTIFF/COG I/O via
+blood-geo geoio; Sentinel-2 scenes, spectral indices, zonal time series,
+STAC, CLI/JSON/MCP for agents.
+
+Start with README.md, then docs/SPEC.md, docs/ARCHITECTURE.md, docs/API.md
+and docs/ROADMAP.md. Implementing agents must follow AGENTS.md.

@@ -1,0 +1,93 @@
+# API contract
+
+This is the target public API. Signatures are illustrative Blood; the
+contract is the semantics. Each milestone in docs/ROADMAP.md turns part
+of this document into compiled, tested code and updates this file to match.
+
+## Arrays
+
+```blood
+Array.zeros(shape) / Array.filled(shape, value) / Array.from_vec(shape, data)
+array.shape() / array.ndim() / array.len()
+array.slice(dim, range) / array.transpose(dims) / array.reshape(shape)
+array.map(fn) / array.zip_map(other, fn)        // broadcasting by shape rules
+array.sum() / array.mean() / array.min() / array.max() / array.percentile(q)
+```
+
+Broadcasting follows NumPy rules. Shape mismatch is a typed error.
+
+## Grids
+
+```blood
+grid.dims() / grid.coord(dim) / grid.crs() / grid.transform()
+grid.sel(dim, value) / grid.isel(dim, index) / grid.slice(dim, range)
+grid.align(other) -> Grid        // fails on CRS/resolution mismatch
+grid.reproject(crs, resolution) / grid.resample(method)
+grid.mask(mask_grid, reason) / grid.where_valid()
+grid.stats() -> Stats { mean, min, max, std, valid, total, valid_fraction }
+```
+
+Statistics over zero valid pixels fail with `capillary.grid.no_valid_pixels`.
+
+## Sentinel-2
+
+```blood
+sentinel2.open_scene(dir) -> Scene
+scene.band(.B04) -> Band          // typed band identity, not a string guess
+scene.cloud_mask() -> Grid<bool>  // from SCL, documented class mapping
+scene.rgb() / scene.false_colour()
+```
+
+Band access by enum prevents B4/B8 mix-ups. Reflectance scaling is applied
+exactly once, at load, and recorded in provenance.
+
+## Indices
+
+```blood
+indices.ndvi(nir: Band, red: Band) -> Grid<f32>
+indices.ndwi(green, nir) / indices.evi(blue, red, nir) / indices.ndre(rededge, nir)
+indices.normalised_difference(a, b)   // generic, validity-propagating
+```
+
+Each index validates band wavelengths and fails with a typed error when
+given bands that cannot form it. Output range and invalid rules are
+documented per index and property-tested.
+
+## Zonal and time series
+
+```blood
+zonal.stats(grid, polygons) -> Vec<ZoneStats>
+zonal.timeseries(scenes, polygons, index_fn) -> Table
+```
+
+Zone statistics report valid fraction per zone and date. A zone with no
+valid pixels is reported as such, never as zero.
+
+## I/O and STAC
+
+```blood
+io.read_geotiff(path, window?) -> Grid
+io.write_geotiff(path, grid, options)
+io.read_cog_window(url, bbox, overview?) -> Grid
+stac.search(bbox, time_range, collection, max_cloud) -> Vec<Item>
+stac.assets(item) -> Vec<Asset>
+```
+
+All I/O declares capabilities. Remote reads fetch only needed tiles.
+
+## CLI
+
+```sh
+capillary info scene/red.tif --json
+capillary ndvi --scene scene/ --mask-clouds --stats --json
+capillary zonal --scene scene/ --polygons fields.geojson --index ndvi
+capillary timeseries --scenes scenes/ --polygons fields.geojson --index ndvi
+capillary search --bbox 48,31,49,32 --from 2020-01-01 --to 2020-12-31 --max-cloud 20
+capillary bench
+```
+
+## Agent surface
+
+`capillary mcp` serves the same operations as MCP tools. Tool inputs and
+outputs are typed JSON mirroring the library types, including validity
+counts and provenance. Errors return the stable error code plus fix hint.
