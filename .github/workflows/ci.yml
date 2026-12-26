@@ -1,0 +1,10 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+      - run: export PATH="$HOME/.blood/bin:$PATH" && blood check && blood test && blood lint pkg
