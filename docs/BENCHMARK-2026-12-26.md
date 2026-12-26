@@ -50,3 +50,20 @@ Its case is different: one unified raster+vector+EO model with
 validity semantics, no GDAL/PROJ/GEOS runtime, one small binary,
 and agent-first typed errors — versus assembling many crates plus
 native bindings in Rust.
+
+### After scanline optimisation (2026-12-26)
+
+Zonal statistics now uses scanline fill instead of per-pixel
+point-in-polygon; temporal mean accumulates grid-by-grid.
+
+| Workload | Capillary | Rust hand-written | Rust geo crate |
+|---|---|---|---|
+| Zonal 2000×2000, 500 polygons | 37 ms | 32 ms | 29 ms |
+| Zonal heavy 8000×8000, 5000 polygons | 572 ms | 506 ms | — |
+| Temporal mean 20×1000×1000 | 207 ms | 161 ms | — |
+
+Goal: beat the Rust standard on EO pipelines, not single kernels.
+Remaining gap is compiler/codegen maturity, not algorithm choice.
+Next: deterministic parallel chunking, f32 fast paths, and a full
+pipeline benchmark (decode + mask + index + zonal + write) where
+single-binary deployment is the differentiator.

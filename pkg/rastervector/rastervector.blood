@@ -10,31 +10,66 @@ pub fn zonal_stats(g: grid.Grid, ring: [geom.Point]) -> Option<array.Stats> {
     let bb = geom.bbox(ring)
     if bb is .None { return .None }
     let bounds = bb ?? geom.BBox { min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
-    let values: Vec<f64> = Vec.with_capacity(1024)
-    let validity: Vec<array.Validity> = Vec.with_capacity(1024)
-    // Restrict scan to the polygon bbox pixel range.
     let t = g.transform
-    let col0 = ((bounds.min_x - t.origin_x) / t.pixel_width).floor()
-    let col1 = ((bounds.max_x - t.origin_x) / t.pixel_width).ceil()
+    // Scanline fill: intersect ring edges with each pixel-centre row
+    // once, then walk contiguous column spans. O(rows*edges + inside
+    // pixels) instead of point-in-polygon per pixel.
     let row0 = ((bounds.max_y - t.origin_y) / t.pixel_height).floor()
     let row1 = ((bounds.min_y - t.origin_y) / t.pixel_height).ceil()
-    let c_start = if col0 < 0.0 { 0 } else { col0.to_u64() }
-    let c_end = if col1 > g.width.to_f64() { g.width } else { col1.to_u64() }
     let r_start = if row0 < 0.0 { 0 } else { row0.to_u64() }
     let r_end = if row1 > g.height.to_f64() { g.height } else { row1.to_u64() }
+    let sum: f64 = 0.0
+    let valid: u64 = 0
+    let total: u64 = 0
+    let min: f64 = 0.0
+    let max: f64 = 0.0
+    let xs: Vec<f64> = Vec.with_capacity(ring.len())
     for row in r_start..r_end {
-        for col in c_start..c_end {
-            let centre = grid.pixel_center(g.transform, col, row)
-            if centre.x < bounds.min_x || centre.x > bounds.max_x { continue }
-            if centre.y < bounds.min_y || centre.y > bounds.max_y { continue }
-            if geom.point_in_polygon(geom.Point { x: centre.x, y: centre.y }, ring) {
-                let idx = row * g.width + col
-                values.push(g.values[idx])
-                validity.push(g.validity[idx])
+        let cy = t.origin_y + (row.to_f64() + 0.5) * t.pixel_height
+        xs.clear()
+        let j: u64 = ring.len() - 1
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[j]
+            if (a.y > cy) != (b.y > cy) {
+                xs.push(a.x + (cy - a.y) * (b.x - a.x) / (b.y - a.y))
             }
+            j = i
+        }
+        // Insertion sort: few crossings per row.
+        for i in 1..xs.len() {
+            let key = xs[i]
+            let k: u64 = i
+            while k > 0 && xs[k - 1] > key {
+                xs[k] = xs[k - 1]
+                k -= 1
+            }
+            xs[k] = key
+        }
+        let pair: u64 = 0
+        while pair + 1 < xs.len() {
+            let x_lo = xs[pair]
+            let x_hi = xs[pair + 1]
+            let c0 = ((x_lo - t.origin_x) / t.pixel_width - 0.5).ceil()
+            let c1 = ((x_hi - t.origin_x) / t.pixel_width - 0.5).ceil()
+            let col_start = if c0 < 0.0 { 0 } else { c0.to_u64() }
+            let col_end = if c1 > g.width.to_f64() { g.width } else { c1.to_u64() }
+            for col in col_start..col_end {
+                let idx = row * g.width + col
+                total += 1
+                if g.validity[idx] is .Valid {
+                    let v = g.values[idx]
+                    if valid == 0 || v < min { min = v }
+                    if valid == 0 || v > max { max = v }
+                    sum += v
+                    valid += 1
+                }
+            }
+            pair += 2
         }
     }
-    array.stats(values.view_of(), validity.view_of())
+    if valid == 0 { return .None }
+    .Some(array.Stats { mean: sum / valid.to_f64(), min, max, valid, total })
 }
 
 /// Mask a grid by a classification band: pixels whose class is in
