@@ -66,6 +66,7 @@ exactly once, at load, and recorded in provenance.
 
 ```blood
 indices.ndvi(nir: Band, red: Band) -> Grid<f32>
+indices.ndvi_calibrated(nir: Band, red: Band, scale: f64, offset: f64) -> Grid<f32>  // reflectance = DN*scale+offset first; required when offset != 0 (Landsat C2 L2)
 indices.ndwi(green, nir) / indices.evi(blue, red, nir) / indices.ndre(rededge, nir)
 indices.normalised_difference(a, b)   // generic, validity-propagating
 ```

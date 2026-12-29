@@ -34,6 +34,27 @@ pub fn ndvi(nir: Band, red: Band) -> Option<grid.Grid> {
     })
 }
 
+/// NDVI from stored DN with explicit radiometric calibration:
+/// reflectance = DN * scale + offset, applied to both bands before the
+/// normalised difference. Required whenever offset != 0 (e.g. Landsat
+/// Collection 2 L2: scale 0.0000275, offset -0.2); raw-DN NDVI is then
+/// systematically wrong because the offset does not cancel in the ratio.
+/// With offset == 0 the scale cancels and this equals ndvi().
+pub fn ndvi_calibrated(mut nir: Band, mut red: Band, scale: f64, offset: f64) -> Option<grid.Grid> {
+    if offset == 0.0 { return ndvi(nir, red) }
+    for i in 0..nir.grid.values.len() {
+        if nir.grid.validity[i] is .Valid {
+            nir.grid.values[i] = nir.grid.values[i] * scale + offset
+        }
+    }
+    for i in 0..red.grid.values.len() {
+        if red.grid.validity[i] is .Valid {
+            red.grid.values[i] = red.grid.values[i] * scale + offset
+        }
+    }
+    ndvi(nir, red)
+}
+
 priv fn test_grid(move values: Vec<f64>) -> grid.Grid {
     grid.Grid {
         width: 2, height: 1, epsg: 32639,
@@ -54,6 +75,21 @@ test "ndvi computes and validates bands" {
     let blue = Band { name: "B02", wavelength_nm: 490.0, grid: test_grid([0.1, 0.2]) }
     let nir2 = Band { name: "B08", wavelength_nm: 842.0, grid: test_grid([0.5, 0.4]) }
     assert ndvi(nir2, blue).is_none()
+}
+
+test "ndvi_calibrated matches reflectance NDVI for Landsat DN" {
+    // Landsat C2 L2: reflectance = DN * 0.0000275 - 0.2.
+    // DN nir 20000 -> 0.35, red 10000 -> 0.075; NDVI = 0.647...
+    // Raw-DN NDVI would be (20000-10000)/30000 = 0.333, badly wrong.
+    let nir = Band { name: "nir08", wavelength_nm: 865.0, grid: test_grid([20000.0, 16000.0]) }
+    let red = Band { name: "red", wavelength_nm: 655.0, grid: test_grid([10000.0, 12000.0]) }
+    let out = ndvi_calibrated(mut nir, mut red, 0.0000275, -0.2)
+    assert out.is_some()
+    let g = out ?? test_grid([0.0, 0.0])
+    let expected0 = (0.35 - 0.075) / (0.35 + 0.075)
+    let expected1 = (0.24 - 0.13) / (0.24 + 0.13)
+    assert g.values[0] - expected0 < 0.000000001 && expected0 - g.values[0] < 0.000000001
+    assert g.values[1] - expected1 < 0.000000001 && expected1 - g.values[1] < 0.000000001
 }
 
 /// NDWI (McFeeters): (green - nir) / (green + nir).

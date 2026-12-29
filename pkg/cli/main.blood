@@ -1,7 +1,10 @@
 namespace cli
 
 // capillary info <file.tif>
-// capillary ndvi <nir.tif> <red.tif>
+// capillary ndvi <nir.tif> <red.tif> [--scale S --offset O | --landsat]
+//   --landsat applies Landsat C2 L2 calibration (0.0000275, -0.2);
+//   without calibration NDVI is computed on stored values, which is
+//   only correct when the offset is zero.
 //
 // Fully independent: GeoTIFF reading is Capillary's own reader,
 // statistics honour per-pixel validity, output is JSON.
@@ -20,6 +23,25 @@ priv fn read_grid(path: str) -> grid.Grid needs { std.sys.Fs } fails { std.sys.I
         values: []
         validity: []
     }
+}
+
+// Radiometric calibration from CLI flags: --landsat preset, or explicit
+// --scale/--offset. Default (1, 0) = stored values are already reflectance
+// (or DN with zero offset, where scale cancels in NDVI).
+priv fn calibration(args: Vec<str>) -> (f64, f64) {
+    let scale: f64 = 1.0
+    let offset: f64 = 0.0
+    for i in 0..args.len() {
+        if args[i] == "--landsat" {
+            scale = 0.0000275
+            offset = -0.2
+        } else if args[i] == "--scale" && i + 1 < args.len() {
+            scale = std.num.parse_f64(args[i + 1]) ?? 1.0
+        } else if args[i] == "--offset" && i + 1 < args.len() {
+            offset = std.num.parse_f64(args[i + 1]) ?? 0.0
+        }
+    }
+    (scale, offset)
 }
 
 priv fn zonal_chunk(shared: std.sync.Shared<grid.Grid>, chunk: u64) -> f64 {
@@ -64,7 +86,8 @@ pub fn main() fails { std.sys.IoError } {
             let red_grid = read_grid(args[2])?
             let nir = indices.Band { name: "B08", wavelength_nm: 842.0, grid: nir_grid }
             let red = indices.Band { name: "B04", wavelength_nm: 665.0, grid: red_grid }
-            let out = indices.ndvi(nir, red)
+            let (scale, offset) = calibration(args)
+            let out = indices.ndvi_calibrated(mut nir, mut red, scale, offset)
             if out is .Some(g) {
                 let s = g.stats()
                 if s is .Some(st) {
@@ -82,7 +105,8 @@ pub fn main() fails { std.sys.IoError } {
             let red_grid = read_grid(args[2])?
             let nir = indices.Band { name: "B08", wavelength_nm: 842.0, grid: nir_grid }
             let red = indices.Band { name: "B04", wavelength_nm: 665.0, grid: red_grid }
-            let out_grid = indices.ndvi(nir, red)
+            let (scale, offset) = calibration(args)
+            let out_grid = indices.ndvi_calibrated(mut nir, mut red, scale, offset)
             if out_grid is .Some(g) {
                 let bytes = geotiff.write_grid_f32(g)
                 std.sys.Fs.write(args[3], bytes)?
@@ -95,7 +119,8 @@ pub fn main() fails { std.sys.IoError } {
             let red_grid = read_grid(args[2])?
             let nir = indices.Band { name: "B08", wavelength_nm: 842.0, grid: nir_grid }
             let red = indices.Band { name: "B04", wavelength_nm: 665.0, grid: red_grid }
-            let out = indices.ndvi(nir, red)
+            let (scale, offset) = calibration(args)
+            let out = indices.ndvi_calibrated(mut nir, mut red, scale, offset)
             if out is .Some(g) {
                 let text_bytes = std.sys.Fs.read(args[3])?
                 let text = str.from_utf8(text_bytes) ?? ""
@@ -206,7 +231,7 @@ pub fn main() fails { std.sys.IoError } {
                 }
             }
         } else {
-            std.sys.Stdio.write_out("capillary 0.1.0\nusage: capillary info <file.tif> | capillary ndvi <nir.tif> <red.tif>\n")?
+            std.sys.Stdio.write_out("capillary 0.1.0\nusage: capillary info <file.tif> | capillary ndvi <nir.tif> <red.tif> [--landsat | --scale S --offset O]\n")?
         }
     }
 }
