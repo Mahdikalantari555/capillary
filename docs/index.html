@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capillary — geospatial infrastructure in Blood</title>
+<meta name="description" content="Capillary is the geospatial infrastructure layer for the Blood programming language: typed grids, GeoTIFF/COG, STAC search, multi-date cubes with SCL masking, spectral indices and zonal statistics. No GDAL, no Python stack.">
+<style>
+  :root { --bg:#0d0f12; --panel:#15181e; --text:#e8e6e3; --muted:#9aa3ad; --accent:#e5484d; --line:#262b33; --code:#1b1f27; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.65 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif; }
+  main { max-width:860px; margin:0 auto; padding:56px 22px 80px; }
+  h1 { font-size:44px; margin:0 0 6px; letter-spacing:-.5px; }
+  h1 .drop { color:var(--accent); }
+  .tagline { font-size:20px; color:var(--muted); margin:0 0 28px; }
+  h2 { font-size:24px; margin:44px 0 12px; }
+  p { margin:10px 0; }
+  a { color:#7cc4ff; text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  code { background:var(--code); padding:2px 6px; border-radius:5px; font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+  pre { background:var(--code); border:1px solid var(--line); border-radius:10px; padding:16px 18px; overflow-x:auto; }
+  pre code { background:none; padding:0; }
+  .badges { display:flex; flex-wrap:wrap; gap:8px; margin:18px 0 6px; }
+  .badge { border:1px solid var(--line); background:var(--panel); border-radius:999px; padding:4px 12px; font-size:13.5px; color:var(--muted); }
+  .badge b { color:var(--text); font-weight:600; }
+  table { border-collapse:collapse; width:100%; margin:14px 0; font-size:15px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; }
+  .note { border-left:3px solid var(--accent); background:var(--panel); padding:12px 16px; border-radius:0 10px 10px 0; margin:20px 0; }
+  footer { margin-top:64px; padding-top:20px; border-top:1px solid var(--line); color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Capillary <span class="drop">🩸</span></h1>
+  <p class="tagline">Geospatial infrastructure for the <a href="https://blood-lang.org">Blood</a> programming language — the layer other code is written on top of.</p>
+
+  <div class="badges">
+    <span class="badge">release <b>v0.3.0</b></span>
+    <span class="badge"><b>46</b> oracle-checked tests</span>
+    <span class="badge">binary <b>~600 KB</b></span>
+    <span class="badge">no GDAL / PROJ / GEOS</span>
+    <span class="badge">MIT</span>
+  </div>
+
+  <p>Capillary moves satellite scenes, field boundaries and terrain into
+  decisions about land, crops and water — with types and effects that make the
+  classic remote-sensing mistakes unrepresentable: mixed-up bands, silent
+  nodata, wrong units, lost CRS, unmasked clouds, and arrays whose dimensions
+  nobody can name. Invalid pixels are explicit values
+  (<code>Valid</code> / <code>Nodata</code> / <code>Masked</code> /
+  <code>OutOfDomain</code>), never silent zeros or NaNs in statistics.</p>
+
+  <h2>Install</h2>
+  <p>Packages install straight from Git with <code>blood pkg add</code>;
+  transitive dependencies resolve automatically:</p>
+  <pre><code>blood pkg add --name cube --path pkg/cube github:Mahdikalantari555/capillary@v0.3.0
+blood pkg add --name stac --path pkg/stac github:Mahdikalantari555/capillary@v0.3.0
+blood pkg add --name grid --path pkg/grid github:Mahdikalantari555/capillary@v0.3.0</code></pre>
+  <p>Prefer no Blood toolchain? There is a Python wrapper around the CLI
+  binary, and prebuilt binaries on the
+  <a href="https://github.com/Mahdikalantari555/capillary/releases">releases page</a>:</p>
+  <pre><code>pip install "git+https://github.com/Mahdikalantari555/capillary.git#subdirectory=python"</code></pre>
+
+  <h2>The Earth-observation workflow</h2>
+  <p>Capillary fills the EO workflow layer of the Blood geospatial ecosystem,
+  composing the lower layer (geometry, CRS, formats, warp) from
+  <a href="https://github.com/adonm/blood-geo">blood-geo</a> instead of
+  rebuilding it:</p>
+  <pre><code>STAC search → COG window → multi-date cube → indices / SCL cloud mask /
+zonal time series → map</code></pre>
+  <ul>
+    <li><b>STAC search client</b> (<code>pkg/stac</code>) — typed
+      <code>SearchQuery</code>/<code>Item</code>/<code>Asset</code>, pure
+      request building and ItemCollection parsing, oracle-checked against a
+      live Earth Search catalogue. Fetching stays a declared capability of
+      the caller.</li>
+    <li><b>Multi-date cube</b> (<code>pkg/cube</code>) — one band over ordered
+      ISO dates; layers must share shape, known CRS and a bit-identical
+      affine transform or validation fails loudly. Sentinel-2 SCL masking,
+      temporal mean/min/max and valid-count reductions, per-date statistics
+      where a fully cloudy date is reported explicitly, never dropped.</li>
+    <li><b>Own GeoTIFF reader/writer</b> (<code>pkg/geotiff</code>) — classic
+      TIFF and BigTIFF, strips/tiles, none/deflate/zstd/LZW, Predictor 2/3,
+      no external geospatial dependency in the core.</li>
+    <li><b>Calibration-aware indices</b> — NDVI applies DN scale/offset before
+      the index (raw-DN NDVI is systematically wrong on Landsat Collection 2),
+      and statistics always report valid count, total and valid fraction.</li>
+  </ul>
+
+  <h2>Packages</h2>
+  <table>
+    <tr><th>Package</th><th>What it is</th></tr>
+    <tr><td><code>array</code>, <code>grid</code></td><td>Typed arrays, validity model, CRS + affine geotransform, compatibility checks</td></tr>
+    <tr><td><code>cube</code></td><td>Multi-date cube: alignment validation, SCL mask, temporal reductions, date series</td></tr>
+    <tr><td><code>stac</code></td><td>STAC search client core (pure; fetching is the caller's capability)</td></tr>
+    <tr><td><code>geotiff</code></td><td>Independent GeoTIFF/COG reader and writer</td></tr>
+    <tr><td><code>indices</code>, <code>eo</code></td><td>Spectral indices with band validation; Sentinel-1/2, Landsat, HLS sensor registry</td></tr>
+    <tr><td><code>rastervector</code></td><td>Scanline zonal statistics, masking, rasterisation</td></tr>
+    <tr><td><code>geom</code>, <code>crs</code>, <code>index</code>, <code>warp</code></td><td>Geometry, EPSG registry and transforms, spatial index, resampling kernels</td></tr>
+    <tr><td><code>geojson</code>, <code>flatgeobuf</code>, <code>geopackage</code>, <code>shapefile</code>, <code>geoparquet</code>, <code>pmtiles</code>, <code>tiles</code>, <code>wkb</code></td><td>Format I/O and tiling</td></tr>
+    <tr><td><code>cli</code></td><td>One ~600 KB binary, JSON on stdout: <code>info</code>, <code>ndvi</code>, <code>ndvi-zonal</code>, <code>stac-body</code>, <code>stac-items</code></td></tr>
+  </table>
+
+  <h2>Honest numbers</h2>
+  <p>NDVI + zonal statistics on a real Sentinel-2 scene: <b>186 ms</b> vs
+  <b>1065 ms</b> for Python/Rasterio, identical checksum. Capillary wins
+  end-to-end EO pipelines (startup, per-call overhead, deployment size), not
+  dense NumPy array math; against Rust/GeoRust the kernels are ~1.2× slower
+  today and the wins are the single binary, zero geospatial dependencies and
+  unified validity semantics. Method and caveats:
+  <a href="https://github.com/Mahdikalantari555/capillary/blob/main/docs/BENCHMARK-2026-12-26.md">benchmark report</a>.</p>
+
+  <div class="note">
+    <p style="margin:0"><b>Status, honestly:</b> v0.3.0. The cube's zonal time
+    series and COG window reading are next; the roadmap is in the repo.
+    Every numeric result is oracle-checked against GDAL/Rasterio, NumPy or a
+    live catalogue before it ships.</p>
+  </div>
+
+  <h2>Links</h2>
+  <ul>
+    <li><a href="https://github.com/Mahdikalantari555/capillary">GitHub repository</a></li>
+    <li><a href="https://github.com/Mahdikalantari555/capillary/blob/main/examples/cube.md">Example: STAC dates → SCL mask → cube</a></li>
+    <li><a href="https://github.com/Mahdikalantari555/capillary/blob/main/examples/stac-search.md">Example: STAC search</a></li>
+    <li><a href="https://github.com/Mahdikalantari555/capillary/blob/main/docs/API.md">API reference</a></li>
+    <li><a href="https://github.com/Mahdikalantari555/capillary/blob/main/CHANGELOG.md">Changelog</a></li>
+  </ul>
+
+  <footer>
+    Capillary is infrastructure, not a complete remote-sensing tool — build on
+    it. Built with help from an AI agent, reviewed and published by the
+    maintainer. Part of the geospatial-in-Blood community alongside
+    blood-geo, geo-blood and bloodsheds.
+  </footer>
+</main>
+</body>
+</html>
