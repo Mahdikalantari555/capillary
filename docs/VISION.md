@@ -2,8 +2,10 @@
 
 ## The ambition
 
-Capillary is a complete, foundational geospatial library in Blood: raster
-and vector data in one coherent, typed, capability-declared system.
+Capillary is geospatial infrastructure in Blood: the layer other code is
+written on top of — raster and vector data in one coherent, typed,
+capability-declared system. It is not a complete remote-sensing tool;
+applications and analyses are built on Capillary, not into it.
 
 Not a port of GDAL, GEOS, PROJ, NumPy, xarray or PostGIS — a ground-up
 foundation that learns from all of them and refuses their worst failure
@@ -14,8 +16,8 @@ agent cannot check before running.
 The long-term goal is simple to state: **any geospatial program a person
 or agent needs to write — reading a COG, joining fields to a time series,
 tiling a city, masking clouds, transforming coordinates — should be
-expressible in Capillary, correctly, in a small native binary with no
-GDAL installation.**
+expressible on top of Capillary, correctly, in a small native binary with
+no GDAL installation.**
 
 ## Why now
 

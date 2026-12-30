@@ -1,17 +1,20 @@
 # Capillary 🩸
 
-**A complete, foundational geospatial library in Blood — raster and vector
-data, rebuilt agent-first.**
+**Geospatial infrastructure in Blood — the layer other code is written on
+top of, rebuilt agent-first.**
 
-Capillary is not a port of Python libraries. It is a ground-up geospatial
-foundation: typed geometry and grids, CRS, spatial indexing, format I/O,
-raster-vector operations, tiling, and Earth-observation semantics in one
-coherent, capability-typed system.
+Capillary is infrastructure only: not a complete remote-sensing tool, and
+not a port of Python libraries. It is the ground-up layer other programs
+are written on top of — typed geometry and grids, CRS, spatial indexing,
+format I/O, raster-vector operations, tiling, and Earth-observation
+semantics in one coherent, capability-typed system. Applications,
+analyses and decisions live in the code built on Capillary, not in
+Capillary itself.
 
 A capillary is the smallest blood vessel: where exchange actually happens.
 It is also how water moves through soil and plants. Capillary moves
 geospatial data — satellite scenes, field boundaries, networks, terrain —
-into decisions about land, crops, water and cities — with types and
+to the programs built on top of it — with types and
 effects that make the classic remote-sensing mistakes unrepresentable:
 mixed-up bands, silent nodata, wrong units, lost CRS, unmasked clouds,
 and arrays whose dimensions nobody can name.
@@ -102,7 +105,7 @@ plausible, wrong number. Capillary's bet:
 
 ## What it covers
 
-The full geospatial core, raster and vector together:
+The infrastructure primitives, raster and vector together:
 
 | Domain | Capillary |
 |---|---|
