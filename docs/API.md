@@ -75,6 +75,46 @@ Each index validates band wavelengths and fails with a typed error when
 given bands that cannot form it. Output range and invalid rules are
 documented per index and property-tested.
 
+## Cube (multi-date, implemented)
+
+One band/variable observed on several dates, every layer on exactly
+the same grid (`pkg/cube`, pure, deps: array + grid). Alignment is
+exact affine equality, not a tolerance; resampling a near-aligned
+layer onto the cube grid is an explicit caller step first.
+
+```blood
+cube.new(dates: Vec<str>, layers: Vec<grid.Grid>) -> Result<Cube, cube.Error>
+cube.validate(c) -> Option<cube.Error>          // .None when valid
+cube.scl_is_clear(class: f64) -> bool           // ESA SCL 2,4,5,6,7; unknown = masked
+cube.apply_scl_mask(layer, classes: [f64]) -> Result<grid.Grid, cube.Error>
+cube.temporal_mean(c) / temporal_min(c) / temporal_max(c) -> Result<grid.Grid, cube.Error>
+cube.valid_count(c) -> Result<grid.Grid, cube.Error>
+cube.date_stats(c) -> Result<Vec<cube.DateStat>, cube.Error>
+```
+
+Dates are ISO `YYYY-MM-DD` (RFC 3339 suffix allowed, as STAC items
+carry), unique and strictly increasing. Validation rejects, with
+typed errors: empty cube, dates/layers length mismatch, malformed,
+duplicate or out-of-order dates, layer shape mismatch, unknown or
+mismatched CRS, transform misalignment, and values/validity lengths
+other than width*height. Every operation re-validates, so a
+hand-built `Cube` cannot bypass the invariants.
+
+Reductions accumulate grid-by-grid over valid pixels only. A pixel
+valid on no date is `.Masked` in every reduction (including
+`valid_count`), never a numeric zero in statistics. `date_stats`
+reports every date; a fully masked date has `mean: .None`,
+`valid_count: 0`, `valid_fraction: 0.0`. SCL masking only removes:
+nodata stays nodata and a clear class never resurrects an invalid
+pixel. Oracle: `tools/oracle_cube.py` (NumPy, same synthetic cube as
+the in-package tests). Example: `examples/cube.md`.
+
+Not yet: zonal time series per zone/date. `rastervector.zonal_stats`
+returns `.None` when a zone has no valid pixels, discarding the
+zone total, so a per-zone valid fraction cannot be reported
+honestly for fully masked zones without a counts-always variant;
+that is the next increment, not a silent approximation here.
+
 ## Zonal and time series
 
 ```blood

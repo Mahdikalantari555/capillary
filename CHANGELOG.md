@@ -1,6 +1,24 @@
 # Changelog
 
 ## Unreleased
+- Multi-date cube (`pkg/cube`, first v0.3 increment): one
+  band/variable over ordered ISO dates, layers required to share
+  shape, known CRS and a bit-identical affine transform (exact
+  equality; `grid.check_compatible` alone does not check the
+  transform). Typed `cube.Error` for empty cube, length mismatch,
+  malformed/duplicate/out-of-order dates, shape/CRS/transform
+  mismatch and bad layer lengths; every operation re-validates.
+  Sentinel-2 SCL masking (`scl_is_clear`: classes 2, 4, 5, 6, 7
+  clear, unknown classes masked; nodata preserved, masking only
+  removes). Temporal mean/min/max and valid-count reductions
+  accumulated grid-by-grid over valid pixels only; pixels valid on
+  no date are `.Masked`, never numeric zero. `date_stats` reports
+  every date, fully masked dates explicit (`mean: .None`).
+  Oracle-checked against NumPy (`tools/oracle_cube.py`, same
+  synthetic cube as the in-package tests, agreement within 1e-12).
+  Pure, deps array + grid only. Not yet: zonal time series (needs a
+  counts-always `rastervector` variant so fully masked zones keep
+  their total) and COG window reading. Example: `examples/cube.md`.
 - STAC search client core (`pkg/stac`): typed `SearchQuery`/`Item`/`Asset`,
   `search_body` for `POST /search` (collections, bbox, datetime,
   `eo:cloud_cover` bound, limit), `parse_items` for ItemCollections

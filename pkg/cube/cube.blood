@@ -1,0 +1,601 @@
+namespace cube
+
+// Multi-date cube: one band/variable observed on several dates, every
+// layer on exactly the same grid. This is the v0.3 time axis of
+// Capillary's EO workflow (STAC search -> COG window -> cube -> indices
+// / cloud mask / zonal time series -> map). Pure and infrastructure
+// only: fetching scenes and reading COG windows stay with the caller,
+// and geometry/CRS/format work stays with the lower layer.
+//
+// A cube is valid only when all of these hold, checked by `validate`
+// (and by every operation here, so a hand-built Cube cannot smuggle
+// invalid state past a reduction):
+//   - at least one date, and one layer per date;
+//   - dates are ISO `YYYY-MM-DD` (an RFC 3339 datetime suffix is
+//     allowed, as STAC items carry), unique and strictly increasing;
+//   - every layer has values/validity of length width*height;
+//   - every layer shares shape, a known CRS, and a bit-identical
+//     affine transform with the first layer. Alignment is exact
+//     equality, not a tolerance: resampling a near-aligned layer onto
+//     the cube grid is an explicit step the caller performs first,
+//     never a silent correction inside the cube.
+
+/// One band/variable over time. `layers[i]` was observed on
+/// `dates[i]`; build through `new` so the invariants above are
+/// checked once at construction.
+pub struct Cube {
+    pub dates: Vec<str>
+    pub layers: Vec<grid.Grid>
+}
+
+/// Why a cube (or a mask application) was rejected. Invalid input
+/// always fails with one of these, never silently proceeds.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// No dates/layers at all.
+    Empty
+    /// `dates` and `layers` have different lengths.
+    LengthMismatch
+    /// A date is not ISO `YYYY-MM-DD` (optional `T...` suffix).
+    InvalidDate
+    /// Two adjacent dates are equal.
+    DuplicateDate
+    /// Dates are not strictly increasing.
+    DatesNotIncreasing
+    /// A layer's shape differs from the first layer (or is zero-size).
+    ShapeMismatch
+    /// A layer has EPSG 0 (unknown CRS).
+    UnknownCrs
+    /// A layer's CRS differs from the first layer.
+    CrsMismatch
+    /// A layer's affine transform is not exactly the first layer's
+    /// (including NaN coefficients).
+    TransformMismatch
+    /// A layer's values/validity length is not width*height, or an
+    /// SCL class array does not match the layer it masks.
+    LayerLengthMismatch
+}
+
+/// Per-date summary of a cube. A fully masked date is reported with
+/// `mean: .None` and `valid_count: 0`, never dropped or zero-filled.
+pub struct DateStat {
+    pub date: str
+    pub mean: Option<f64>
+    pub valid_count: u64
+    pub total: u64
+    pub valid_fraction: f64
+}
+
+/// Build a cube, rejecting invalid input with a typed error.
+///
+/// Example:
+///   let built = cube.new(
+///       ["2026-06-01", "2026-06-11"],
+///       [layer_jun01, layer_jun11],
+///   )
+///   if built is .Ok(c) { let mean = cube.temporal_mean(c) }
+pub fn new(move dates: Vec<str>, move layers: Vec<grid.Grid>) -> Result<Cube, Error> {
+    let c = Cube { dates, layers }
+    let problem = validate(c)
+    if problem is .Some(err) { return .Err(err) }
+    .Ok(c)
+}
+
+/// The first invariant `c` violates, or `.None` when the cube is
+/// valid. Mirrors `grid.Grid.check_compatible` in shape; every cube
+/// operation runs this first.
+pub fn validate(c: Cube) -> Option<Error> {
+    if c.dates.len() != c.layers.len() { return .Some(.LengthMismatch) }
+    if c.dates.len() == 0 { return .Some(.Empty) }
+    for i in 0..c.dates.len() {
+        if !valid_date(c.dates[i]) { return .Some(.InvalidDate) }
+        if i > 0 {
+            if c.dates[i] == c.dates[i - 1] { return .Some(.DuplicateDate) }
+            if !date_lt(c.dates[i - 1], c.dates[i]) {
+                return .Some(.DatesNotIncreasing)
+            }
+        }
+    }
+    let first = c.layers[0]
+    for i in 0..c.layers.len() {
+        let layer = c.layers[i]
+        if layer.width == 0 || layer.height == 0 {
+            return .Some(.ShapeMismatch)
+        }
+        let pixels = layer.width * layer.height
+        if layer.values.len() != pixels || layer.validity.len() != pixels {
+            return .Some(.LayerLengthMismatch)
+        }
+        if layer.width != first.width || layer.height != first.height {
+            return .Some(.ShapeMismatch)
+        }
+        if layer.epsg == 0 { return .Some(.UnknownCrs) }
+        if layer.epsg != first.epsg { return .Some(.CrsMismatch) }
+        if !same_transform(layer.transform, first.transform) {
+            return .Some(.TransformMismatch)
+        }
+    }
+    .None
+}
+
+priv fn valid_date(date: str) -> bool {
+    let bytes = std.bytes.of_str(date)
+    if bytes.len() < 10 { return false }
+    if bytes[4] != 45 || bytes[7] != 45 { return false }
+    // An RFC 3339 datetime suffix ("2026-06-01T07:30:00Z", as STAC
+    // items carry) is allowed; anything else after the date is not.
+    if bytes.len() > 10 && bytes[10] != 84 { return false }
+    for i in 0..10 {
+        if i != 4 && i != 7 && (bytes[i] < 48 || bytes[i] > 57) {
+            return false
+        }
+    }
+    let month = (bytes[5] - 48).to_u64() * 10 + (bytes[6] - 48).to_u64()
+    let day = (bytes[8] - 48).to_u64() * 10 + (bytes[9] - 48).to_u64()
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+// Lexicographic byte order, which for ISO dates is chronological.
+priv fn date_lt(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let n = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    for i in 0..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+    }
+    ab.len() < bb.len()
+}
+
+priv fn same_transform(a: grid.Affine, b: grid.Affine) -> bool {
+    // Exact equality on all six coefficients. A NaN coefficient is
+    // unequal to itself, so NaN transforms are rejected here too.
+    a.origin_x == b.origin_x
+        && a.pixel_width == b.pixel_width
+        && a.row_rotation == b.row_rotation
+        && a.origin_y == b.origin_y
+        && a.col_rotation == b.col_rotation
+        && a.pixel_height == b.pixel_height
+}
+
+// --- Sentinel-2 SCL cloud masking ---
+//
+// Scene Classification Layer classes (ESA Sentinel-2 L2A):
+//   0  no data                 masked
+//   1  saturated / defective   masked
+//   2  dark area pixels        clear
+//   3  cloud shadows           masked
+//   4  vegetation              clear
+//   5  not vegetated           clear
+//   6  water                   clear
+//   7  unclassified            clear
+//   8  cloud, medium prob.     masked
+//   9  cloud, high prob.       masked
+//   10 thin cirrus             masked
+//   11 snow / ice              masked
+// Anything outside 0..11 (including non-integer values) is unknown
+// and treated as masked: unknown is explicit, never assumed clear.
+// This clear set matches `indices.scl_invalid_classes`.
+
+/// Whether an SCL class value is clear surface (2, 4, 5, 6, 7).
+/// Unknown classes are not clear.
+pub fn scl_is_clear(class: f64) -> bool {
+    class == 2.0 || class == 4.0 || class == 5.0
+        || class == 6.0 || class == 7.0
+}
+
+/// Apply an SCL classification to a layer: valid pixels whose class
+/// is not clear become `.Masked`. Masking only removes: nodata stays
+/// nodata, already-masked/out-of-domain pixels keep their reason,
+/// and a clear class never resurrects an invalid pixel. A class
+/// array that does not match the layer is a typed error, not a
+/// silent truncation.
+///
+/// Example:
+///   let masked = cube.apply_scl_mask(layer, scl_grid.values.view_of())
+pub fn apply_scl_mask(
+    layer: grid.Grid, classes: [f64],
+) -> Result<grid.Grid, Error> {
+    let pixels = layer.width * layer.height
+    if layer.values.len() != pixels || layer.validity.len() != pixels
+        || classes.len() != pixels {
+        return .Err(.LayerLengthMismatch)
+    }
+    let out = layer.clone()
+    for i in 0..pixels {
+        if out.validity[i] is .Valid && !scl_is_clear(classes[i]) {
+            out.validity[i] = .Masked
+        }
+    }
+    .Ok(out)
+}
+
+// --- temporal reductions ---
+//
+// Accumulated grid-by-grid (sequential access over each layer), never
+// pixel-by-pixel across the stack. Only `.Valid` pixels contribute;
+// masked/nodata/out-of-domain pixels are skipped, so placeholder
+// values stored under invalid pixels can never leak into a result.
+// A pixel valid on no date comes back `.Masked` (its stored value is
+// a 0.0 placeholder that validity keeps out of every statistic) —
+// the same convention as `kernels.temporal_mean`. Results carry the
+// cube's shape, CRS and transform.
+
+priv struct Accum {
+    sums: Vec<f64>
+    mins: Vec<f64>
+    maxs: Vec<f64>
+    counts: Vec<u64>
+}
+
+priv fn accumulate(c: Cube) -> Accum {
+    let first = c.layers[0]
+    let pixels = first.width * first.height
+    let sums: Vec<f64> = Vec.with_capacity(pixels)
+    let mins: Vec<f64> = Vec.with_capacity(pixels)
+    let maxs: Vec<f64> = Vec.with_capacity(pixels)
+    let counts: Vec<u64> = Vec.with_capacity(pixels)
+    for _px in 0..pixels {
+        sums.push(0.0)
+        mins.push(0.0)
+        maxs.push(0.0)
+        counts.push(0)
+    }
+    for i in 0..c.layers.len() {
+        let layer = c.layers[i]
+        for px in 0..pixels {
+            if layer.validity[px] is .Valid {
+                let v = layer.values[px]
+                if counts[px] == 0 || v < mins[px] { mins[px] = v }
+                if counts[px] == 0 || v > maxs[px] { maxs[px] = v }
+                sums[px] += v
+                counts[px] += 1
+            }
+        }
+    }
+    Accum { sums, mins, maxs, counts }
+}
+
+priv fn finish(c: Cube, move values: Vec<f64>, counts: Vec<u64>) -> grid.Grid {
+    let first = c.layers[0]
+    let validity: Vec<array.Validity> = Vec.with_capacity(counts.len())
+    for px in 0..counts.len() {
+        if counts[px] > 0 {
+            validity.push(.Valid)
+        } else {
+            values[px] = 0.0
+            validity.push(.Masked)
+        }
+    }
+    grid.Grid {
+        width: first.width
+        height: first.height
+        epsg: first.epsg
+        transform: first.transform
+        values
+        validity
+    }
+}
+
+/// Per-pixel mean over the dates where the pixel is valid.
+pub fn temporal_mean(c: Cube) -> Result<grid.Grid, Error> {
+    let problem = validate(c)
+    if problem is .Some(err) { return .Err(err) }
+    let acc = accumulate(c)
+    let values: Vec<f64> = Vec.with_capacity(acc.counts.len())
+    for px in 0..acc.counts.len() {
+        if acc.counts[px] > 0 {
+            values.push(acc.sums[px] / acc.counts[px].to_f64())
+        } else {
+            values.push(0.0)
+        }
+    }
+    .Ok(finish(c, values, acc.counts))
+}
+
+/// Per-pixel minimum over the dates where the pixel is valid.
+pub fn temporal_min(c: Cube) -> Result<grid.Grid, Error> {
+    let problem = validate(c)
+    if problem is .Some(err) { return .Err(err) }
+    let acc = accumulate(c)
+    .Ok(finish(c, acc.mins, acc.counts))
+}
+
+/// Per-pixel maximum over the dates where the pixel is valid.
+pub fn temporal_max(c: Cube) -> Result<grid.Grid, Error> {
+    let problem = validate(c)
+    if problem is .Some(err) { return .Err(err) }
+    let acc = accumulate(c)
+    .Ok(finish(c, acc.maxs, acc.counts))
+}
+
+/// Per-pixel count of valid observations, as a grid. Pixels valid on
+/// no date are `.Masked` like every other reduction, so statistics
+/// over the count grid describe observed pixels only; use
+/// `date_stats` when the zero-observation share itself matters.
+pub fn valid_count(c: Cube) -> Result<grid.Grid, Error> {
+    let problem = validate(c)
+    if problem is .Some(err) { return .Err(err) }
+    let acc = accumulate(c)
+    let values: Vec<f64> = Vec.with_capacity(acc.counts.len())
+    for px in 0..acc.counts.len() {
+        values.push(acc.counts[px].to_f64())
+    }
+    .Ok(finish(c, values, acc.counts))
+}
+
+/// One `DateStat` per date, in cube order. Fully masked dates are
+/// reported explicitly (`mean: .None`, `valid_fraction: 0.0`).
+pub fn date_stats(c: Cube) -> Result<Vec<DateStat>, Error> {
+    let problem = validate(c)
+    if problem is .Some(err) { return .Err(err) }
+    let out: Vec<DateStat> = Vec.with_capacity(c.layers.len())
+    for i in 0..c.layers.len() {
+        let layer = c.layers[i]
+        let s = array.stats(layer.values.view_of(), layer.validity.view_of())
+        let total = layer.width * layer.height
+        if s is .Some(stats) {
+            out.push(DateStat {
+                date: c.dates[i].clone()
+                mean: .Some(stats.mean)
+                valid_count: stats.valid
+                total
+                valid_fraction: stats.valid.to_f64() / total.to_f64()
+            })
+        } else {
+            out.push(DateStat {
+                date: c.dates[i].clone()
+                mean: .None
+                valid_count: 0
+                total
+                valid_fraction: 0.0
+            })
+        }
+    }
+    .Ok(out)
+}
+
+// --- tests ---
+//
+// The synthetic cube below is shared with the NumPy oracle in
+// tools/oracle_cube.py: same values, same validity, same expected
+// results asserted on both sides. Placeholder 999.0 sits under every
+// invalid pixel so any leak into a statistic fails loudly.
+
+priv fn test_transform() -> grid.Affine {
+    grid.Affine {
+        origin_x: 500000.0, pixel_width: 10.0, row_rotation: 0.0,
+        origin_y: 3500000.0, col_rotation: 0.0, pixel_height: -10.0,
+    }
+}
+
+priv fn test_layer(
+    move values: Vec<f64>, move validity: Vec<array.Validity>,
+) -> grid.Grid {
+    grid.Grid {
+        width: 3, height: 2, epsg: 32639, transform: test_transform(),
+        values, validity,
+    }
+}
+
+priv fn synthetic_cube() -> Cube {
+    let built = new(
+        ["2026-06-01", "2026-06-11", "2026-06-21"],
+        [
+            test_layer(
+                [0.10, 0.20, 999.0, 0.40, 999.0, 0.60],
+                [.Valid, .Valid, .Nodata, .Valid, .Masked, .Valid],
+            ),
+            test_layer(
+                [0.20, 999.0, 0.30, 0.60, 999.0, 0.70],
+                [.Valid, .Masked, .Valid, .Valid, .Nodata, .Valid],
+            ),
+            test_layer(
+                [0.30, 0.40, 0.50, 999.0, 999.0, 0.80],
+                [.Valid, .Valid, .Valid, .Masked, .Masked, .Valid],
+            ),
+        ],
+    )
+    if built is .Ok(c) { return c }
+    Cube { dates: [], layers: [] }
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    a - b < 0.000000000001 && b - a < 0.000000000001
+}
+
+priv fn expect_err(result: Result<Cube, Error>, want: Error) {
+    assert result.is_err()
+    if result is .Err(err) { assert err == want }
+}
+
+test "cube validation rejects each invalid shape of input" {
+    let layer = test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid])
+    expect_err(new([], []), .Empty)
+    expect_err(new(["2026-06-01"], []), .LengthMismatch)
+    expect_err(new(["2026-13-01"], [layer.clone()]), .InvalidDate)
+    expect_err(new(["01/06/2026"], [layer.clone()]), .InvalidDate)
+    expect_err(
+        new(["2026-06-01", "2026-06-01"], [layer.clone(), layer.clone()]),
+        .DuplicateDate,
+    )
+    expect_err(
+        new(["2026-06-11", "2026-06-01"], [layer.clone(), layer.clone()]),
+        .DatesNotIncreasing,
+    )
+    // RFC 3339 datetimes from STAC items are accepted.
+    assert new(["2026-06-01T07:30:00Z"], [layer.clone()]).is_ok()
+
+    let short = test_layer([1.0, 2.0], [.Valid, .Valid])
+    expect_err(new(["2026-06-01"], [short]), .LayerLengthMismatch)
+
+    let narrow = grid.Grid {
+        width: 2, height: 2, epsg: 32639, transform: test_transform(),
+        values: [1.0, 2.0, 3.0, 4.0],
+        validity: [.Valid, .Valid, .Valid, .Valid],
+    }
+    expect_err(
+        new(["2026-06-01", "2026-06-11"], [layer.clone(), narrow]),
+        .ShapeMismatch,
+    )
+
+    let unknown = test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid])
+    unknown.epsg = 0
+    expect_err(new(["2026-06-01"], [unknown]), .UnknownCrs)
+
+    let other_crs = test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid])
+    other_crs.epsg = 4326
+    expect_err(
+        new(["2026-06-01", "2026-06-11"], [layer.clone(), other_crs]),
+        .CrsMismatch,
+    )
+}
+
+test "cube rejects shifted transform with same shape and crs" {
+    // grid.check_compatible does not look at the transform; the cube
+    // must, or a half-pixel shift would silently mix ground areas.
+    let a = test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid])
+    let shifted = test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid])
+    shifted.transform.origin_x += 5.0
+    assert a.check_compatible(shifted).is_none()
+    expect_err(
+        new(["2026-06-01", "2026-06-11"], [a, shifted]),
+        .TransformMismatch,
+    )
+}
+
+test "scl clear set matches the ESA class table" {
+    // Clear: 2 dark area, 4 vegetation, 5 not vegetated, 6 water,
+    // 7 unclassified. Masked: 0, 1, 3, 8, 9, 10, 11 and unknowns.
+    let clear: Vec<f64> = [2.0, 4.0, 5.0, 6.0, 7.0]
+    for i in 0..clear.len() { assert scl_is_clear(clear[i]) }
+    let masked: Vec<f64> = [0.0, 1.0, 3.0, 8.0, 9.0, 10.0, 11.0]
+    for i in 0..masked.len() { assert !scl_is_clear(masked[i]) }
+    assert !scl_is_clear(12.0)
+    assert !scl_is_clear(-1.0)
+    assert !scl_is_clear(4.5)
+}
+
+test "scl mask removes cloud, preserves nodata, rejects bad length" {
+    let layer = test_layer(
+        [0.10, 0.20, 999.0, 0.40, 0.50, 0.60],
+        [.Valid, .Valid, .Nodata, .Valid, .Valid, .Valid],
+    )
+    let classes: Vec<f64> = [4.0, 8.0, 0.0, 11.0, 2.0, 99.0]
+    let masked = apply_scl_mask(layer, classes.view_of())
+    assert masked.is_ok()
+    if masked is .Ok(g) {
+        assert g.validity[0] is .Valid
+        assert g.validity[1] is .Masked
+        assert g.validity[2] is .Nodata
+        assert g.validity[3] is .Masked
+        assert g.validity[4] is .Valid
+        assert g.validity[5] is .Masked
+    }
+    let short_classes: Vec<f64> = [4.0, 4.0]
+    let layer2 = test_layer(
+        [0.10, 0.20, 0.30, 0.40, 0.50, 0.60],
+        [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid],
+    )
+    assert apply_scl_mask(layer2, short_classes.view_of()).is_err()
+}
+
+test "temporal reductions match the oracle cube" {
+    let c = synthetic_cube()
+    let mean = temporal_mean(c)
+    assert mean.is_ok()
+    if mean is .Ok(g) {
+        assert g.width == 3 && g.height == 2 && g.epsg == 32639
+        assert approx(g.values[0], 0.20)
+        assert approx(g.values[1], 0.30)
+        assert approx(g.values[2], 0.40)
+        assert approx(g.values[3], 0.50)
+        assert approx(g.values[5], 0.70)
+        // Pixel 4 is valid on no date: masked, never a numeric 0.
+        assert g.validity[4] is .Masked
+        assert g.stats().is_some()
+    }
+    let min = temporal_min(c)
+    assert min.is_ok()
+    if min is .Ok(g) {
+        assert approx(g.values[0], 0.10)
+        assert approx(g.values[1], 0.20)
+        assert approx(g.values[2], 0.30)
+        assert approx(g.values[3], 0.40)
+        assert approx(g.values[5], 0.60)
+        assert g.validity[4] is .Masked
+    }
+    let max = temporal_max(c)
+    assert max.is_ok()
+    if max is .Ok(g) {
+        assert approx(g.values[0], 0.30)
+        assert approx(g.values[1], 0.40)
+        assert approx(g.values[2], 0.50)
+        assert approx(g.values[3], 0.60)
+        assert approx(g.values[5], 0.80)
+        assert g.validity[4] is .Masked
+    }
+    let count = valid_count(c)
+    assert count.is_ok()
+    if count is .Ok(g) {
+        assert g.values[0] == 3.0
+        assert g.values[1] == 2.0
+        assert g.values[2] == 2.0
+        assert g.values[3] == 2.0
+        assert g.values[5] == 3.0
+        assert g.validity[4] is .Masked
+    }
+}
+
+test "date stats report every date, fully masked included" {
+    let c = synthetic_cube()
+    let stats = date_stats(c)
+    assert stats.is_ok()
+    if stats is .Ok(rows) {
+        assert rows.len() == 3
+        assert rows[0].date == "2026-06-01"
+        assert rows[0].valid_count == 4 && rows[0].total == 6
+        assert approx(rows[0].valid_fraction, 4.0 / 6.0)
+        if rows[0].mean is .Some(m) { assert approx(m, 0.325) }
+        if rows[1].mean is .Some(m) { assert approx(m, 0.45) }
+        if rows[2].mean is .Some(m) { assert approx(m, 0.50) }
+    }
+    let cloudy = new(
+        ["2026-06-01", "2026-06-11"],
+        [
+            test_layer([0.10, 0.20, 0.30, 0.40, 0.50, 0.60],
+                [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid]),
+            test_layer([999.0, 999.0, 999.0, 999.0, 999.0, 999.0],
+                [.Masked, .Masked, .Masked, .Masked, .Masked, .Masked]),
+        ],
+    )
+    assert cloudy.is_ok()
+    if cloudy is .Ok(cc) {
+        let rows_result = date_stats(cc)
+        assert rows_result.is_ok()
+        if rows_result is .Ok(rows) {
+            assert rows.len() == 2
+            assert rows[1].mean.is_none()
+            assert rows[1].valid_count == 0
+            assert rows[1].valid_fraction == 0.0
+        }
+    }
+}
+
+test "reductions reject a hand-built invalid cube" {
+    let bad = Cube {
+        dates: ["2026-06-11", "2026-06-01"],
+        layers: [
+            test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid]),
+            test_layer([1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                [.Valid, .Valid, .Valid, .Valid, .Valid, .Valid]),
+        ],
+    }
+    assert temporal_mean(bad).is_err()
+    assert date_stats(bad).is_err()
+}
