@@ -2,6 +2,8 @@ namespace cli
 
 // capillary info <file.tif>
 // capillary ndvi <nir.tif> <red.tif> [--scale S --offset O | --landsat]
+// capillary stac-body <collection> <west> <south> <east> <north> <start> <end> <max-cloud>
+// capillary stac-items <search-response.json>
 //   --landsat applies Landsat C2 L2 calibration (0.0000275, -0.2);
 //   without calibration NDVI is computed on stored values, which is
 //   only correct when the offset is zero.
@@ -230,8 +232,35 @@ pub fn main() fails { std.sys.IoError } {
                     std.sys.Stdio.write_out("{\"bench\":\"temporal\",\"mean\":${st.mean}}\n")?
                 }
             }
+        } else if cmd == "stac-body" && args.len() > 8 {
+            // Print a STAC /search request body; fetching is the caller's
+            // declared capability, parsing the reply is `stac-items`.
+            let q = stac.query(args[1])
+            q.bbox = [
+                std.num.parse_f64(args[2]) ?? 0.0,
+                std.num.parse_f64(args[3]) ?? 0.0,
+                std.num.parse_f64(args[4]) ?? 0.0,
+                std.num.parse_f64(args[5]) ?? 0.0,
+            ]
+            q.datetime_start = args[6].clone()
+            q.datetime_end = args[7].clone()
+            let cloud = std.num.parse_f64(args[8]) ?? -1.0
+            if cloud >= 0.0 { q.max_cloud_cover = .Some(cloud) }
+            if args.len() > 9 { q.limit = std.num.parse_u64(args[9]) ?? 100 }
+            std.sys.Stdio.write_out("${stac.search_body(q)}\n")?
+        } else if cmd == "stac-items" && args.len() > 1 {
+            let text_bytes = std.sys.Fs.read(args[1])?
+            let text = str.from_utf8(text_bytes) ?? ""
+            let items = stac.parse_items(text)
+            let out = "{\"items\":["
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                out.push("{\"id\":\"${items[i].id}\",\"collection\":\"${items[i].collection}\",\"datetime\":\"${items[i].datetime}\",\"cloud_cover\":${items[i].cloud_cover},\"assets\":${items[i].assets.len()}}")
+            }
+            out.push("],\"next\":\"${stac.next_link(text)}\"}\n")
+            std.sys.Stdio.write_out(out)?
         } else {
-            std.sys.Stdio.write_out("capillary 0.1.0\nusage: capillary info <file.tif> | capillary ndvi <nir.tif> <red.tif> [--landsat | --scale S --offset O]\n")?
+            std.sys.Stdio.write_out("capillary 0.1.0\nusage: capillary info <file.tif> | capillary ndvi <nir.tif> <red.tif> [--landsat | --scale S --offset O] | capillary stac-body <collection> <w> <s> <e> <n> <start> <end> <max-cloud> | capillary stac-items <response.json>\n")?
         }
     }
 }

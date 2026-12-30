@@ -1,12 +1,108 @@
 namespace stac
 
-// STAC item parsing: asset hrefs and collection/datetime extraction
-// from item JSON, enough to drive downloads without a JSON library.
+// STAC search client core: build a `/search` request body and parse an
+// ItemCollection response into typed items, with no JSON dependency and
+// no I/O. Fetching stays a declared capability of the caller: POST
+// `search_body(query)` to a catalogue's search endpoint, then hand the
+// response text to `parse_items`. Pagination is explicit through
+// `next_link`, never a hidden loop.
 
 pub struct Asset {
     pub key: str
     pub href: str
+    pub media_type: str
 }
+
+pub struct Item {
+    pub id: str
+    pub collection: str
+    pub datetime: str
+    /// `eo:cloud_cover` percent; -1 when the item does not carry it.
+    /// Unknown is explicit, never silently zero.
+    pub cloud_cover: f64
+    /// [west, south, east, north] when present, empty otherwise.
+    pub bbox: Vec<f64>
+    pub assets: Vec<Asset>
+}
+
+pub struct SearchQuery {
+    pub collections: Vec<str>
+    /// [west, south, east, north]; empty means no spatial filter.
+    pub bbox: Vec<f64>
+    /// RFC 3339 instant, or "" for open start.
+    pub datetime_start: str
+    /// RFC 3339 instant, or "" for open end.
+    pub datetime_end: str
+    pub limit: u64
+    /// Upper bound for `eo:cloud_cover` percent, when set.
+    pub max_cloud_cover: Option<f64>
+}
+
+/// A query for one collection with no other filters; set fields on the
+/// returned value before calling `search_body`.
+pub fn query(collection: str) -> SearchQuery {
+    SearchQuery {
+        collections: [collection.clone()],
+        bbox: [],
+        datetime_start: "",
+        datetime_end: "",
+        limit: 100,
+        max_cloud_cover: .None,
+    }
+}
+
+priv fn escape_json(text: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else { out.push(text[i..i + 1]) }
+    }
+    out
+}
+
+/// The JSON body for `POST /search` on a STAC API catalogue
+/// (Earth Search, Planetary Computer, Copernicus Data Space, ...).
+pub fn search_body(q: SearchQuery) -> str {
+    let out = "{"
+    let first = true
+    if q.collections.len() > 0 {
+        out.push("\"collections\":[")
+        for i in 0..q.collections.len() {
+            if i > 0 { out.push(",") }
+            out.push("\"${escape_json(q.collections[i])}\"")
+        }
+        out.push("]")
+        first = false
+    }
+    if q.bbox.len() == 4 {
+        if !first { out.push(",") }
+        out.push("\"bbox\":[${q.bbox[0]},${q.bbox[1]},${q.bbox[2]},${q.bbox[3]}]")
+        first = false
+    }
+    if q.datetime_start.len() > 0 || q.datetime_end.len() > 0 {
+        if !first { out.push(",") }
+        let start = if q.datetime_start.len() > 0 { q.datetime_start } else { ".." }
+        let end = if q.datetime_end.len() > 0 { q.datetime_end } else { ".." }
+        out.push("\"datetime\":\"${escape_json(start)}/${escape_json(end)}\"")
+        first = false
+    }
+    if q.max_cloud_cover is .Some(cloud) {
+        if !first { out.push(",") }
+        out.push("\"query\":{\"eo:cloud_cover\":{\"lt\":${cloud}}}")
+        first = false
+    }
+    if !first { out.push(",") }
+    out.push("\"limit\":${q.limit}}")
+    out
+}
+
+// --- minimal JSON scanning (strings and brace matching only) ---
 
 priv fn find_all(text: str, needle: str) -> Vec<u64> {
     let out: Vec<u64> = Vec.with_capacity(16)
@@ -34,25 +130,201 @@ priv fn quoted_after(text: str, at: u64) -> str {
     text[start..j]
 }
 
-/// All asset hrefs in a STAC item, keyed by the preceding asset name
-/// when recoverable, otherwise by index.
-pub fn assets(item_json: str) -> Vec<Asset> {
-    let out: Vec<Asset> = Vec.with_capacity(16)
-    let positions = find_all(item_json, "\"href\"")
-    for i in 0..positions.len() {
-        let href = quoted_after(item_json, positions[i] + 6)
-        if href.len() > 0 {
-            out.push(Asset { key: "asset_${i}", href: href.clone() })
+/// First string value for `key` in a JSON text, "" when absent.
+pub fn field(text: str, key: str) -> str {
+    // Only a key followed by ':' counts: a string *value* equal to the
+    // key (e.g. {"rel":"collection",...} in item links, which Earth
+    // Search emits before the top-level "collection" field) must not
+    // be mistaken for the field itself.
+    let needle = "\"${key}\""
+    let positions = find_all(text, needle)
+    let bytes = std.bytes.of_str(text)
+    for p in 0..positions.len() {
+        let i = positions[p] + needle.len()
+        while i < bytes.len() && (bytes[i] == 32 || bytes[i] == 10 || bytes[i] == 9) { i += 1 }
+        if i < bytes.len() && bytes[i] == 58 {
+            return quoted_after(text, i + 1)
+        }
+    }
+    ""
+}
+
+priv fn is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn number_after(text: str, key: str) -> Option<f64> {
+    let needle = "\"${key}\""
+    let positions = find_all(text, needle)
+    if positions.len() == 0 { return .None }
+    let bytes = std.bytes.of_str(text)
+    let i = positions[0] + needle.len()
+    while i < bytes.len() && bytes[i] != 58 { i += 1 }
+    i += 1
+    while i < bytes.len() && (bytes[i] == 32 || bytes[i] == 10 || bytes[i] == 9) { i += 1 }
+    let start = i
+    while i < bytes.len()
+        && (is_digit(bytes[i]) || bytes[i] == 45 || bytes[i] == 46
+            || bytes[i] == 101 || bytes[i] == 69 || bytes[i] == 43) {
+        i += 1
+    }
+    if i == start { return .None }
+    let num: Vec<u8> = Vec.with_capacity(i - start)
+    for k in start..i { num.push(bytes[k]) }
+    let num_text = str.from_utf8(num) ?? ""
+    try { .Some(std.num.parse_f64(num_text)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn bbox_of(text: str) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(4)
+    let positions = find_all(text, "\"bbox\"")
+    if positions.len() == 0 { return out }
+    let bytes = std.bytes.of_str(text)
+    let i = positions[0] + 6
+    while i < bytes.len() && bytes[i] != 91 { i += 1 }
+    i += 1
+    while i < bytes.len() && bytes[i] != 93 {
+        if is_digit(bytes[i]) || bytes[i] == 45 {
+            let start = i
+            while i < bytes.len()
+                && (is_digit(bytes[i]) || bytes[i] == 45 || bytes[i] == 46
+                    || bytes[i] == 101 || bytes[i] == 69 || bytes[i] == 43) {
+                i += 1
+            }
+            let num: Vec<u8> = Vec.with_capacity(i - start)
+            for k in start..i { num.push(bytes[k]) }
+            let num_text = str.from_utf8(num) ?? ""
+            let value = try { std.num.parse_f64(num_text)? } catch { std.Malformed { .. } => 0.0 }
+            out.push(value)
+        } else {
+            i += 1
         }
     }
     out
 }
 
-pub fn field(item_json: str, key: str) -> str {
-    let needle = "\"${key}\""
-    let positions = find_all(item_json, needle)
+// End index (exclusive) of the JSON object starting at `start` ('{'),
+// honouring strings and escapes. Returns text length when unbalanced.
+priv fn object_end(text: str, start: u64) -> u64 {
+    let bytes = std.bytes.of_str(text)
+    let depth: i64 = 0
+    let in_string = false
+    let i = start
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_string {
+            if b == 92 { i += 1 }
+            else if b == 34 { in_string = false }
+        } else if b == 34 {
+            in_string = true
+        } else if b == 123 {
+            depth += 1
+        } else if b == 125 {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    bytes.len()
+}
+
+/// All assets of one STAC item JSON, with their real asset keys
+/// ("red", "nir", "B04", ...) and media types when present.
+pub fn assets(item_json: str) -> Vec<Asset> {
+    let out: Vec<Asset> = Vec.with_capacity(16)
+    let positions = find_all(item_json, "\"assets\"")
+    if positions.len() == 0 { return out }
+    let bytes = std.bytes.of_str(item_json)
+    let i = positions[0] + 8
+    while i < bytes.len() && bytes[i] != 123 { i += 1 }
+    if i >= bytes.len() { return out }
+    let end = object_end(item_json, i)
+    i += 1
+    // Walk depth-1 keys of the assets object.
+    while i < end {
+        while i < end && bytes[i] != 34 { i += 1 }
+        if i >= end { break }
+        let key = quoted_after(item_json, i)
+        let j = i + 1
+        while j < end && bytes[j] != 34 { j += 1 }
+        j += 1
+        while j < end && bytes[j] != 123 && bytes[j] != 44 { j += 1 }
+        if j >= end || bytes[j] != 123 { break }
+        let asset_end = object_end(item_json, j)
+        let asset_json = item_json[j..asset_end]
+        let href = field(asset_json, "href")
+        if href.len() > 0 {
+            out.push(Asset {
+                key: key.clone(),
+                href: href.clone(),
+                media_type: field(asset_json, "type").clone(),
+            })
+        }
+        i = asset_end
+    }
+    out
+}
+
+/// One asset of an item by key, e.g. `find_asset(item, "red")`.
+pub fn find_asset(item: Item, key: str) -> Option<Asset> {
+    for i in 0..item.assets.len() {
+        if item.assets[i].key == key { return .Some(item.assets[i].clone()) }
+    }
+    .None
+}
+
+/// Parse a STAC ItemCollection (the `/search` response) into items.
+/// A bare Item is accepted too and returned as a one-item list.
+pub fn parse_items(json: str) -> Vec<Item> {
+    let out: Vec<Item> = Vec.with_capacity(16)
+    let positions = find_all(json, "\"features\"")
+    if positions.len() == 0 {
+        if field(json, "id").len() > 0 { out.push(parse_item(json)) }
+        return out
+    }
+    let bytes = std.bytes.of_str(json)
+    let i = positions[0] + 10
+    while i < bytes.len() && bytes[i] != 91 { i += 1 }
+    i += 1
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != 123 && bytes[i] != 93 { i += 1 }
+        if i >= bytes.len() || bytes[i] == 93 { break }
+        let end = object_end(json, i)
+        out.push(parse_item(json[i..end].clone()))
+        i = end
+    }
+    out
+}
+
+priv fn parse_item(item_json: str) -> Item {
+    let cloud = number_after(item_json, "eo:cloud_cover")
+    Item {
+        id: field(item_json, "id").clone(),
+        collection: field(item_json, "collection").clone(),
+        datetime: field(item_json, "datetime").clone(),
+        cloud_cover: cloud ?? -1.0,
+        bbox: bbox_of(item_json),
+        assets: assets(item_json),
+    }
+}
+
+/// The `next` pagination href of an ItemCollection, "" on the last page.
+/// POST that URL with the link's body, or GET it, per the catalogue.
+pub fn next_link(json: str) -> str {
+    let positions = find_all(json, "\"links\"")
     if positions.len() == 0 { return "" }
-    quoted_after(item_json, positions[0] + needle.len())
+    // The collection-level links come after the features.
+    let bytes = std.bytes.of_str(json)
+    let i = positions[positions.len() - 1] + 7
+    while i < bytes.len() && bytes[i] != 91 { i += 1 }
+    i += 1
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != 123 && bytes[i] != 93 { i += 1 }
+        if i >= bytes.len() || bytes[i] == 93 { break }
+        let end = object_end(json, i)
+        let link = json[i..end]
+        if field(link, "rel") == "next" { return field(link, "href").clone() }
+        i = end
+    }
+    ""
 }
 
 test "stac item parsing" {
@@ -60,5 +332,52 @@ test "stac item parsing" {
     assert field(item, "collection") == "sentinel-2-l2a"
     let found = assets(item)
     assert found.len() == 1
+    assert found[0].key == "red"
     assert found[0].href == "https://example.com/red.tif"
+}
+
+test "field ignores string values equal to the key" {
+    let item = "{\"links\":[{\"rel\":\"collection\",\"type\":\"application/json\"}],\"collection\":\"sentinel-2-l2a\"}"
+    assert field(item, "collection") == "sentinel-2-l2a"
+}
+
+test "search body carries collection bbox datetime cloud limit" {
+    let q = query("sentinel-2-l2a")
+    q.bbox = [48.0, 31.0, 49.5, 32.5]
+    q.datetime_start = "2026-06-01T00:00:00Z"
+    q.datetime_end = "2026-06-30T23:59:59Z"
+    q.max_cloud_cover = .Some(20.0)
+    q.limit = 50
+    let body = search_body(q)
+    assert body == "{\"collections\":[\"sentinel-2-l2a\"],\"bbox\":[48.0,31.0,49.5,32.5],\"datetime\":\"2026-06-01T00:00:00Z/2026-06-30T23:59:59Z\",\"query\":{\"eo:cloud_cover\":{\"lt\":20.0}},\"limit\":50}"
+}
+
+test "parse item collection with assets cloud bbox next" {
+    let json = ""
+    json.push("{\"type\":\"FeatureCollection\",\"features\":[")
+    json.push("{\"type\":\"Feature\",\"id\":\"S2B_20260615\",\"collection\":\"sentinel-2-l2a\",")
+    json.push("\"bbox\":[48.1,31.2,49.0,32.0],")
+    json.push("\"properties\":{\"datetime\":\"2026-06-15T07:30:00Z\",\"eo:cloud_cover\":4.5},")
+    json.push("\"assets\":{\"red\":{\"href\":\"https://example.com/B04.tif\",\"type\":\"image/tiff; application=geotiff\"},")
+    json.push("\"nir\":{\"href\":\"https://example.com/B08.tif\"}},")
+    json.push("\"links\":[{\"rel\":\"self\",\"href\":\"https://example.com/item.json\"}]},")
+    json.push("{\"type\":\"Feature\",\"id\":\"S2A_20260620\",\"collection\":\"sentinel-2-l2a\",")
+    json.push("\"properties\":{\"datetime\":\"2026-06-20T07:30:00Z\"},")
+    json.push("\"assets\":{\"red\":{\"href\":\"https://example.com/B04b.tif\"}}}")
+    json.push("],\"links\":[{\"rel\":\"next\",\"href\":\"https://example.com/search?page=2\"}]}")
+    let items = parse_items(json)
+    assert items.len() == 2
+    assert items[0].id == "S2B_20260615"
+    assert items[0].collection == "sentinel-2-l2a"
+    assert items[0].datetime == "2026-06-15T07:30:00Z"
+    assert items[0].cloud_cover == 4.5
+    assert items[0].bbox.len() == 4
+    assert items[0].bbox[2] == 49.0
+    assert items[0].assets.len() == 2
+    let red = find_asset(items[0].clone(), "red")
+    assert red.is_some()
+    assert (red ?? Asset { key: "", href: "", media_type: "" }).href == "https://example.com/B04.tif"
+    // Missing cloud cover is explicit -1, never a silent zero.
+    assert items[1].cloud_cover == -1.0
+    assert next_link(json) == "https://example.com/search?page=2"
 }

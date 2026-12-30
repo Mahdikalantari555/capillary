@@ -1,6 +1,16 @@
 # Changelog
 
 ## Unreleased
+- STAC search client core (`pkg/stac`): typed `SearchQuery`/`Item`/`Asset`,
+  `search_body` for `POST /search` (collections, bbox, datetime,
+  `eo:cloud_cover` bound, limit), `parse_items` for ItemCollections
+  (real asset keys + media types, explicit -1 for missing cloud cover),
+  `find_asset`, `next_link` pagination. Pure, no I/O: fetching stays a
+  declared capability of the caller. CLI: `stac-body`, `stac-items`.
+  Oracle-checked 2026-12-30 against a live Earth Search response
+  (id/collection/datetime/cloud/asset-count matched Python `json`
+  exactly; the check caught and fixed a `rel:"collection"` false match).
+  Example: `examples/stac-search.md`.
 - Fix: NDVI calibration. `indices.ndvi_calibrated(nir, red, scale, offset)`
   applies reflectance = DN*scale+offset before NDVI; CLI `ndvi`,
   `ndvi-write` and `ndvi-zonal` accept `--landsat` (C2 L2 0.0000275/-0.2)
