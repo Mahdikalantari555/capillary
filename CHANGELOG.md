@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-30
 - Multi-date cube (`pkg/cube`, first v0.3 increment): one
   band/variable over ordered ISO dates, layers required to share
   shape, known CRS and a bit-identical affine transform (exact

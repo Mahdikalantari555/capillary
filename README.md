@@ -24,8 +24,10 @@ agent-first systems language. It is designed so that an AI agent can write
 correct geospatial code on the first try, and so that a human can audit
 exactly what that code will read, compute and write before it runs.
 
-> Status: v0.1.0 released. Independent core (own GeoTIFF reader/writer, no
-> GDAL/PROJ/GEOS dependency), 35 oracle-checked tests, CI on every push,
+> Status: v0.3.0 released. Independent core (own GeoTIFF reader/writer, no
+> GDAL/PROJ/GEOS dependency), STAC search client and multi-date cube with
+> SCL masking and temporal reductions, 46 oracle-checked tests, CI on
+> every push,
 > Linux binary on the [releases page](https://github.com/Mahdikalantari555/capillary/releases).
 > Honest benchmarks: [docs/BENCHMARK-2026-12-26.md](docs/BENCHMARK-2026-12-26.md).
 
@@ -46,7 +48,7 @@ Windows yet), then either put `capillary` on your `PATH` or point
 `CAPILLARY_BIN` at it:
 
 ```bash
-curl -L -o capillary https://github.com/Mahdikalantari555/capillary/releases/download/v0.1.0/capillary-linux-x86_64
+curl -L -o capillary https://github.com/Mahdikalantari555/capillary/releases/download/v0.3.0/capillary-linux-x86_64
 chmod +x capillary
 export CAPILLARY_BIN="$PWD/capillary"
 ```
@@ -75,10 +77,18 @@ JSON on stdout, one ~600 KB binary, no runtime dependencies.
 
 ### Blood library
 
-Add the packages under `pkg/` to your Blood workspace and depend on the
-ones you need (`array`, `grid`, `geotiff`, `indices`, `rastervector`, `eo`,
-`crs`, `geom`, and the format packages). Pure packages also compile to
-WebAssembly.
+Install the packages you need straight from Git:
+
+```sh
+blood pkg add --name cube   --path pkg/cube   github:Mahdikalantari555/capillary@v0.3.0
+blood pkg add --name stac   --path pkg/stac   github:Mahdikalantari555/capillary@v0.3.0
+blood pkg add --name grid   --path pkg/grid   github:Mahdikalantari555/capillary@v0.3.0
+```
+
+Transitive dependencies (`array`, `grid`, …) resolve automatically.
+Available packages live under `pkg/` (`array`, `grid`, `cube`, `stac`,
+`geotiff`, `indices`, `rastervector`, `eo`, `crs`, `geom`, and the format
+packages). Pure packages also compile to WebAssembly.
 
 ## Why
 
