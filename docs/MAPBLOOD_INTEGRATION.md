@@ -94,3 +94,13 @@ The first MapBlood 3D terrain consumer accepts a bounded EPSG:4326 COG DEM. To m
 This is a proposed terrain-specific manifest and does not change the existing CapillaryCube schema. Its machine-readable draft is [schemas/capillary-terrain-v1.schema.json](../schemas/capillary-terrain-v1.schema.json), with an example at [tests/fixtures/capillary-terrain-v1.json](../tests/fixtures/capillary-terrain-v1.json). Capillary remains responsible for producing the DEM, declaring its horizontal CRS, vertical datum, units, NoData and scale/offset, and recording provenance. MapBlood validates and displays the manifest; it does not calculate or reinterpret terrain elevations. The current MapBlood DEM renderer supports EPSG:4326 only and does not reproject projected DEMs. Terrain manifests with missing CRS, vertical datum or units must be rejected rather than guessed.
 
 The manifest's `grid.bounds` must agree with the COG geographic bounds within the declared pixel-size tolerance. A future shared JSON Schema and offline producer/consumer fixtures should pin this contract before it is declared stable.
+
+
+## Producer status
+
+A reference producer and shared validation are implemented in the Python
+layer (`python/capillary/terrain.py`: `terrain_manifest`,
+`validate_terrain_manifest`) with unit tests in
+`tests/test_terrain_manifest.py`, verified end to end against the MapBlood
+consumer with a local DEM GeoTIFF. A Blood CLI producer is future work;
+the contract remains proposed until both sides ship it.

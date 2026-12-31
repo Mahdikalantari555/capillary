@@ -108,5 +108,9 @@ def ndvi_zonal(nir: str | Path, red: str | Path, zones: str | Path) -> ZonalResu
     )
 
 
+from .terrain import (  # noqa: E402
+    TerrainManifestError, terrain_manifest, validate_terrain_manifest)
+
 __all__ = ["CapillaryError", "RasterInfo", "IndexStats", "ZonalResult",
-           "info", "ndvi", "ndvi_zonal"]
+           "info", "ndvi", "ndvi_zonal", "TerrainManifestError",
+           "terrain_manifest", "validate_terrain_manifest"]
