@@ -4,7 +4,7 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Blood
-        run: curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+        run: curl -fsSL -o /tmp/blood-install.sh https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh /tmp/blood-install.sh
       - run: export PATH="$HOME/.blood/bin:$PATH" && blood check && blood test && blood lint pkg
