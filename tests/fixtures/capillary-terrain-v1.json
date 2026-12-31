@@ -1,0 +1,25 @@
+{
+  "type": "CapillaryTerrain",
+  "schemaVersion": "1.0.0",
+  "asset": {
+    "href": "./dem.tif",
+    "mediaType": "image/tiff; application=geotiff; profile=cloud-optimized",
+    "role": "elevation"
+  },
+  "grid": {
+    "crs": "EPSG:4326",
+    "bounds": [-123.2, 37.1, -122.9, 37.5]
+  },
+  "elevation": {
+    "units": "m",
+    "verticalDatum": "EGM96",
+    "nodata": -9999,
+    "scale": 1,
+    "offset": 0
+  },
+  "provenance": {
+    "producer": "Capillary",
+    "operation": "terrain-export",
+    "createdAt": "2026-12-31T00:00:00Z"
+  }
+}
